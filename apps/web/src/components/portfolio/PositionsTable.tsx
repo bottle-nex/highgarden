@@ -27,7 +27,6 @@ interface Props {
 export default function PositionsTable({ search, group, sort }: Props): JSX.Element {
     const positions = usePositionsStore(selectAllPositions);
     const loading = usePositionsStore(selectPositionsLoading);
-    const error = usePositionsStore((state) => state.error);
 
     const { groupCount, visiblePositions } = useMemo(() => {
         const query = search.trim().toLowerCase();
@@ -68,17 +67,6 @@ export default function PositionsTable({ search, group, sort }: Props): JSX.Elem
         return (
             <div className="mt-6 py-16 text-center text-white/40 text-sm border border-white/8 bg-dark-base rounded-lg">
                 Loading positions…
-            </div>
-        );
-    }
-
-    if (error && positions.length === 0) {
-        return (
-            <div
-                role="alert"
-                className="mt-6 py-16 text-center text-rose-400/80 text-sm border border-white/8 bg-dark-base rounded-lg"
-            >
-                Could not load positions
             </div>
         );
     }
