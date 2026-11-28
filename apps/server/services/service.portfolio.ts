@@ -3,6 +3,9 @@ import {
     type FillDTO,
     type PositionDTO,
     type PositionStatus,
+    type PriceHistoryPoint,
+    type ProfitLossDTO,
+    type ProfitTimeRange,
     Outcome,
     MarketStatus,
 } from "@solmarket/types";
@@ -10,6 +13,14 @@ import { services } from "../index";
 import SpreadService from "./service.spread";
 
 const FILL_HISTORY_LIMIT = 100;
+const DAY_MS = 86_400_000;
+const RANGE_DAYS: Record<Exclude<ProfitTimeRange, "ALL">, number> = {
+    "1D": 1,
+    "1W": 7,
+    "1M": 30,
+};
+const OPENING_PRICE_LOOKBACK_SECONDS = (7 * DAY_MS) / 1_000;
+const OPENING_PRICE_CONCURRENCY = 6;
 
 interface FillRow {
     id: string;
@@ -37,6 +48,16 @@ interface FillRow {
 interface OutcomeAggregate {
     shares: number;
     avgCostCents: number;
+}
+
+interface PortfolioHolding {
+    market: Pick<FillRow["market"], "status" | "winningOutcome"> & {
+        resolvedAt: Date | null;
+    };
+    outcome: FillRow["outcome"];
+    tokenId: string;
+    openingShares: number;
+    shares: number;
 }
 
 export default class PortfolioService {
@@ -128,6 +149,150 @@ export default class PortfolioService {
         }));
     }
 
+    public async get_profit_loss(user_id: string, range: ProfitTimeRange): Promise<ProfitLossDTO> {
+        const now = new Date();
+        const cutoff = range === "ALL" ? null : now.getTime() - RANGE_DAYS[range] * DAY_MS;
+        const where = { userId: user_id, createdAt: { lte: now } };
+        const [fills, claims] = await prisma.$transaction(
+            [
+                prisma.fill.findMany({
+                    where,
+                    select: {
+                        marketId: true,
+                        outcome: true,
+                        side: true,
+                        size: true,
+                        price: true,
+                        createdAt: true,
+                        market: {
+                            select: {
+                                status: true,
+                                winningOutcome: true,
+                                resolvedAt: true,
+                                polymarket: { select: { yesTokenId: true, noTokenId: true } },
+                            },
+                        },
+                    },
+                }),
+                prisma.claim.findMany({
+                    where,
+                    select: { marketId: true, outcome: true, payoutCents: true, createdAt: true },
+                }),
+            ],
+            { isolationLevel: "RepeatableRead" },
+        );
+
+        // Trading cash flows plus the change in marked inventory are equivalent to
+        // realized P&L plus the change in unrealized P&L, without rounding cost basis.
+        let total_cents = 0;
+        const holdings = new Map<string, PortfolioHolding>();
+        for (const fill of fills) {
+            const key = `${fill.marketId}:${fill.outcome}`;
+            let holding = holdings.get(key);
+            if (!holding) {
+                const { yesTokenId, noTokenId } = fill.market.polymarket;
+                holding = {
+                    market: fill.market,
+                    outcome: fill.outcome,
+                    tokenId: fill.outcome === "YES" ? yesTokenId : noTokenId,
+                    openingShares: 0,
+                    shares: 0,
+                };
+                holdings.set(key, holding);
+            }
+            const shares = fill.side === "BUY" ? fill.size : -fill.size;
+            holding.shares += shares;
+            if (cutoff !== null && fill.createdAt.getTime() < cutoff) {
+                holding.openingShares += shares;
+            } else {
+                total_cents -= shares * fill.price;
+            }
+        }
+
+        for (const claim of claims) {
+            // A claim drains the winning outcome's entire remaining balance.
+            const holding = holdings.get(`${claim.marketId}:${claim.outcome}`);
+            if (holding) holding.shares = 0;
+            if (cutoff !== null && claim.createdAt.getTime() < cutoff) {
+                if (holding) holding.openingShares = 0;
+            } else {
+                total_cents += claim.payoutCents;
+            }
+        }
+
+        const opening_shares = new Map<string, number>();
+        for (const holding of holdings.values()) {
+            const { market, outcome, tokenId, shares, openingShares } = holding;
+            const status = PortfolioService.position_status(
+                market.status,
+                market.winningOutcome,
+                outcome,
+            );
+            const settlement = PortfolioService.settlement_price_cents(status);
+            if (shares > 0) {
+                const mark = settlement ?? PortfolioService.current_price_cents(tokenId);
+                if (mark === null) return { totalCents: null };
+                total_cents += shares * mark;
+            }
+            if (cutoff === null || openingShares <= 0) continue;
+            if (settlement !== null && market.resolvedAt && market.resolvedAt.getTime() < cutoff) {
+                total_cents -= openingShares * settlement;
+            } else {
+                opening_shares.set(tokenId, (opening_shares.get(tokenId) ?? 0) + openingShares);
+            }
+        }
+
+        if (cutoff !== null && opening_shares.size > 0) {
+            const opening_value = await PortfolioService.opening_value_cents(
+                opening_shares,
+                cutoff,
+            );
+            if (opening_value === null) return { totalCents: null };
+            total_cents -= opening_value;
+        }
+        return { totalCents: total_cents };
+    }
+
+    private static async opening_value_cents(
+        shares_by_token: Map<string, number>,
+        cutoff: number,
+    ): Promise<number | null> {
+        const end = Math.floor(cutoff / 1_000);
+        const start = end - OPENING_PRICE_LOOKBACK_SECONDS;
+        const holdings = [...shares_by_token];
+        let total = 0;
+        for (let i = 0; i < holdings.length; i += OPENING_PRICE_CONCURRENCY) {
+            const marks = await Promise.all(
+                holdings.slice(i, i + OPENING_PRICE_CONCURRENCY).map(async ([token_id, shares]) => {
+                    const history = await services.clob.fetch_price_history(token_id, {
+                        startTs: start,
+                        endTs: end + 1,
+                        fidelity: 5,
+                    });
+                    let latest: PriceHistoryPoint | undefined;
+                    for (const point of history) {
+                        if (
+                            point.t >= start &&
+                            point.t <= end &&
+                            point.p >= 0 &&
+                            point.p <= 1 &&
+                            (!latest || point.t > latest.t)
+                        ) {
+                            latest = point;
+                        }
+                    }
+                    const mark = PortfolioService.bid_price_cents(latest?.p ?? null);
+                    return mark === null ? null : shares * mark;
+                }),
+            );
+            for (const mark of marks) {
+                if (mark === null) return null;
+                total += mark;
+            }
+        }
+        return total;
+    }
+
     private static async fetch_user_fills(user_id: string): Promise<FillRow[]> {
         return prisma.fill.findMany({
             where: { userId: user_id },
@@ -173,10 +338,19 @@ export default class PortfolioService {
 
     private static current_price_cents(token_id: string): number | null {
         const top = services.book_cache.getTopOfBook(token_id);
-        if (!top) return null;
-        const shifted = SpreadService.shift_top(top.bestBid ?? null, "BID");
+        return PortfolioService.bid_price_cents(top?.bestBid ?? null);
+    }
+
+    private static bid_price_cents(price: number | null): number | null {
+        const shifted = SpreadService.shift_top(price, "BID");
         if (shifted === null) return null;
         return Math.round(shifted * 100);
+    }
+
+    private static settlement_price_cents(status: PositionStatus): number | null {
+        if (status === "WON") return 100;
+        if (status === "LOST") return 0;
+        return null;
     }
 
     private static build_position(
@@ -190,14 +364,8 @@ export default class PortfolioService {
         const traded_usd = (agg.avgCostCents * agg.shares) / 100;
         const to_win_usd = agg.shares;
         const claimable_usd = status === "WON" ? agg.shares : 0;
-        const value_usd =
-            status === "WON"
-                ? agg.shares
-                : status === "LOST"
-                  ? 0
-                  : current_cents !== null
-                    ? (current_cents * agg.shares) / 100
-                    : traded_usd;
+        const mark = PortfolioService.settlement_price_cents(status) ?? current_cents;
+        const value_usd = mark === null ? traded_usd : (mark * agg.shares) / 100;
 
         return {
             marketId: m.id,

@@ -7,6 +7,12 @@ interface RangeMap {
     fidelity: number;
 }
 
+interface HistoryWindow {
+    startTs: number;
+    endTs: number;
+    fidelity: number;
+}
+
 const RANGE_TO_CLOB: Record<PriceHistoryRange, RangeMap> = {
     "1h": { interval: "1h", fidelity: 1 },
     "6h": { interval: "6h", fidelity: 5 },
@@ -29,15 +35,23 @@ export class ClobClient {
 
     async fetch_price_history(
         token_id: string,
-        range: PriceHistoryRange,
+        range: PriceHistoryRange | HistoryWindow,
     ): Promise<PriceHistoryPoint[]> {
-        const map = RANGE_TO_CLOB[range];
         const url = new URL("/prices-history", this.base_url);
         url.searchParams.set("market", token_id);
-        url.searchParams.set("interval", map.interval);
-        url.searchParams.set("fidelity", String(map.fidelity));
+        const params = typeof range === "string" ? RANGE_TO_CLOB[range] : range;
+        if ("interval" in params) {
+            url.searchParams.set("interval", params.interval);
+        } else {
+            url.searchParams.set("startTs", String(params.startTs));
+            url.searchParams.set("endTs", String(params.endTs));
+        }
+        url.searchParams.set("fidelity", String(params.fidelity));
 
-        const res = await fetch(url);
+        const res = await fetch(
+            url,
+            typeof range === "string" ? undefined : { signal: AbortSignal.timeout(5_000) },
+        );
         if (!res.ok) {
             throw new Error(`clob price-history failed: ${res.status} ${res.statusText}`);
         }
