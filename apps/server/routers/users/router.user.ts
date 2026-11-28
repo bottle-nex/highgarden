@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { prisma } from "@solmarket/database";
+import { PROFIT_TIME_RANGES } from "@solmarket/types";
 import { requireAuth } from "../../middleware/middleware.auth";
 import { rate_limiters as rl } from "../../middleware/middleware.rate-limit";
 import ResponseWriter from "../../services/service.response";
@@ -96,6 +97,21 @@ user_router.get("/me/fills", rl.read, requireAuth, async (req, res) => {
         return ResponseWriter.success(res, fills, "OK");
     } catch (err) {
         console.error("[users/me/fills]", err);
+        return ResponseWriter.system_error(res);
+    }
+});
+
+user_router.get("/me/profit-loss", rl.read, requireAuth, async (req, res) => {
+    const range = PROFIT_TIME_RANGES.find((value) => value === req.query.range);
+    if (!range) {
+        return ResponseWriter.invalid_data(res, "invalid range");
+    }
+
+    try {
+        const profit_loss = await portfolio.get_profit_loss(req.user!.id, range);
+        return ResponseWriter.success(res, profit_loss, "OK");
+    } catch (err) {
+        console.error("[users/me/profit-loss]", err);
         return ResponseWriter.system_error(res);
     }
 });
