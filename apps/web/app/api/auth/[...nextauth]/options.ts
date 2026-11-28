@@ -31,18 +31,23 @@ export const authOption: NextAuthOptions = {
         async signIn({ user, account }: { user: UserType; account: Account | null }) {
             try {
                 if (account?.provider === 'google') {
+                    if (!account.id_token) return false;
+
                     const response = await axios.post(SIGNIN_URL, {
-                        user,
-                        account,
+                        idToken: account.id_token,
                     });
 
                     const result = response.data;
 
                     if (result?.success) {
-                        user.id = result.data.user.id.toString();
-                        user.token = result.data.token;
+                        const { user: verifiedUser, token } = result.data;
+                        user.id = verifiedUser.id.toString();
+                        user.email = verifiedUser.email;
+                        user.name = verifiedUser.name ?? null;
+                        user.image = verifiedUser.image ?? null;
+                        user.token = token;
                         user.provider = 'google';
-                        user.walletPublicKey = result.data.user.walletPublicKey ?? null;
+                        user.walletPublicKey = verifiedUser.walletPublicKey ?? null;
                         return true;
                     }
                     return false;
@@ -54,7 +59,8 @@ export const authOption: NextAuthOptions = {
 
                 return false;
             } catch (err) {
-                console.error('[next-auth signIn]', err);
+                const status = axios.isAxiosError(err) ? err.response?.status : undefined;
+                console.error('[next-auth signIn] Sign-in exchange failed', status);
                 return false;
             }
         },
