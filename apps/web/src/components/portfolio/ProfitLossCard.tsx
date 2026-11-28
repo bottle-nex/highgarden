@@ -1,5 +1,6 @@
 'use client';
 import { JSX, useState } from 'react';
+import type { ProfitLossDTO } from '@solmarket/types';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { usePortfolioProfitLoss } from '@/hooks/usePortfolioProfitLoss';
@@ -16,7 +17,6 @@ const STATUS_LABELS = {
     'signed-out': 'Sign in to view profit or loss',
     loading: 'Loading…',
     error: 'Unable to load profit or loss',
-    success: 'Price unavailable',
 };
 
 const usd_fmt = new Intl.NumberFormat('en-US', {
@@ -28,7 +28,6 @@ const usd_fmt = new Intl.NumberFormat('en-US', {
 export default function ProfitLossCard(): JSX.Element {
     const [activeRange, setActiveRange] = useState<ProfitTimeRange>('1D');
     const summary = usePortfolioProfitLoss(activeRange);
-    const amount = summary.status === 'success' ? summary.data.totalCents : null;
 
     return (
         <div className="border border-white/8 col-span-1 p-5 sm:p-6 bg-dark-base rounded-lg flex flex-col">
@@ -60,21 +59,10 @@ export default function ProfitLossCard(): JSX.Element {
                 </div>
             </div>
             <div className="mt-5 min-h-9 sm:min-h-10" aria-live="polite">
-                {amount === null ? (
-                    <span className="text-sm text-white/55">{STATUS_LABELS[summary.status]}</span>
+                {summary.status === 'success' ? (
+                    <ProfitLossAmount data={summary.data} />
                 ) : (
-                    <span
-                        className={cn(
-                            'text-3xl sm:text-[40px] leading-none font-semibold tracking-tight tabular-nums',
-                            amount > 0
-                                ? 'text-emerald-400'
-                                : amount < 0
-                                  ? 'text-rose-400'
-                                  : 'text-white',
-                        )}
-                    >
-                        {usd_fmt.format(amount / 100)}
-                    </span>
+                    <span className="text-sm text-white/55">{STATUS_LABELS[summary.status]}</span>
                 )}
             </div>
             <p className="mt-1.5 text-xs text-white/45">{PERIOD_LABELS[activeRange]}</p>
@@ -85,5 +73,26 @@ export default function ProfitLossCard(): JSX.Element {
                 </p>
             </div>
         </div>
+    );
+}
+
+function ProfitLossAmount({ data }: { data: ProfitLossDTO }): JSX.Element {
+    const amount = data.totalCents === null ? data.realizedCents : data.totalCents;
+    return (
+        <>
+            <span
+                className={cn(
+                    'text-3xl sm:text-[40px] leading-none font-semibold tracking-tight tabular-nums',
+                    amount > 0 && 'text-emerald-400',
+                    amount < 0 && 'text-rose-400',
+                    amount === 0 && 'text-white',
+                )}
+            >
+                {usd_fmt.format(amount / 100)}
+            </span>
+            {data.totalCents === null && (
+                <p className="mt-1.5 text-xs text-white/55">Realized P&amp;L · Price unavailable</p>
+            )}
+        </>
     );
 }

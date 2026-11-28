@@ -11,6 +11,7 @@ import {
 } from "@solmarket/types";
 import { services } from "../index";
 import { ENV } from "../config/config.env";
+import { fetch_polymarket_fallback } from "../polymarket/orderbook";
 
 const FILL_HISTORY_LIMIT = 100;
 const DAY_MS = 86_400_000;
@@ -20,7 +21,7 @@ const RANGE_DAYS: Record<Exclude<ProfitTimeRange, "ALL">, number> = {
     "1M": 30,
 };
 const OPENING_PRICE_LOOKBACK_SECONDS = (7 * DAY_MS) / 1_000;
-const OPENING_PRICE_CONCURRENCY = 6;
+const PRICE_LOOKUP_CONCURRENCY = 6;
 
 interface FillRow {
     id: string;
@@ -59,6 +60,7 @@ interface PortfolioHolding {
     openingShares: number;
     openingCostCents: number;
     shares: number;
+    costCents: number;
     claimedInRange: boolean;
 }
 
@@ -188,6 +190,7 @@ export default class PortfolioService {
         // Trading cash flows plus the change in marked inventory are equivalent to
         // realized P&L plus the change in unrealized P&L, without rounding cost basis.
         let total_cents = 0;
+        let realized_cents = 0;
         const holdings = new Map<string, PortfolioHolding>();
         for (const fill of fills) {
             const key = `${fill.marketId}:${fill.outcome}`;
@@ -201,22 +204,28 @@ export default class PortfolioService {
                     openingShares: 0,
                     openingCostCents: 0,
                     shares: 0,
+                    costCents: 0,
                     claimedInRange: false,
                 };
                 holdings.set(key, holding);
             }
             const shares = fill.side === "BUY" ? fill.size : -fill.size;
+            let sold_cost_cents = 0;
+            if (fill.side === "BUY") {
+                holding.costCents += shares * fill.price;
+            } else if (holding.shares > 0) {
+                sold_cost_cents =
+                    holding.costCents * (Math.min(fill.size, holding.shares) / holding.shares);
+                holding.costCents -= sold_cost_cents;
+            }
             holding.shares += shares;
             if (cutoff !== null && fill.createdAt.getTime() < cutoff) {
-                if (shares > 0) {
-                    holding.openingCostCents += shares * fill.price;
-                } else if (holding.openingShares > 0) {
-                    holding.openingCostCents *=
-                        Math.max(0, holding.openingShares + shares) / holding.openingShares;
-                }
-                holding.openingShares += shares;
+                holding.openingCostCents = holding.costCents;
+                holding.openingShares = holding.shares;
             } else {
                 total_cents -= shares * fill.price;
+                if (fill.side === "SELL")
+                    realized_cents += fill.size * fill.price - sold_cost_cents;
             }
         }
 
@@ -229,10 +238,12 @@ export default class PortfolioService {
             } else {
                 if (holding) holding.claimedInRange = true;
                 total_cents += claim.payoutCents;
+                realized_cents += claim.payoutCents - (holding?.costCents ?? 0);
             }
         }
 
         const opening_shares = new Map<string, number>();
+        const unpriced_shares = new Map<string, number>();
         for (const holding of holdings.values()) {
             const { market, outcome, tokenId, shares, openingShares } = holding;
             const status = PortfolioService.position_status(
@@ -243,8 +254,11 @@ export default class PortfolioService {
             const settlement = PortfolioService.settlement_price_cents(status);
             if (shares > 0) {
                 const mark = settlement ?? PortfolioService.current_price_cents(tokenId);
-                if (mark === null) return { totalCents: null };
-                total_cents += shares * mark;
+                if (mark === null) {
+                    unpriced_shares.set(tokenId, (unpriced_shares.get(tokenId) ?? 0) + shares);
+                } else {
+                    total_cents += shares * mark;
+                }
             }
             if (cutoff === null || openingShares <= 0) continue;
             if (holding.claimedInRange) {
@@ -261,46 +275,43 @@ export default class PortfolioService {
             }
         }
 
-        if (cutoff !== null && opening_shares.size > 0) {
-            const opening_value = await PortfolioService.opening_value_cents(
-                opening_shares,
-                cutoff,
+        const partial: ProfitLossDTO = {
+            totalCents: null,
+            realizedCents: Math.round(realized_cents),
+        };
+        if (unpriced_shares.size > 0) {
+            const current_value = await PortfolioService.marked_value_cents(
+                unpriced_shares,
+                async (token_id) => {
+                    const book = await fetch_polymarket_fallback(token_id);
+                    return PortfolioService.bid_price_cents(book?.bids[0]?.price ?? null);
+                },
             );
-            if (opening_value === null) return { totalCents: null };
+            if (current_value === null) return partial;
+            total_cents += current_value;
+        }
+
+        if (cutoff !== null && opening_shares.size > 0) {
+            const opening_value = await PortfolioService.marked_value_cents(
+                opening_shares,
+                (token_id) => PortfolioService.opening_price_cents(token_id, cutoff),
+            );
+            if (opening_value === null) return partial;
             total_cents -= opening_value;
         }
         return { totalCents: Math.round(total_cents) };
     }
 
-    private static async opening_value_cents(
+    private static async marked_value_cents(
         shares_by_token: Map<string, number>,
-        cutoff: number,
+        price_cents: (_token_id: string) => Promise<number | null>,
     ): Promise<number | null> {
-        const end = Math.floor(cutoff / 1_000);
-        const start = end - OPENING_PRICE_LOOKBACK_SECONDS;
         const holdings = [...shares_by_token];
         let total = 0;
-        for (let i = 0; i < holdings.length; i += OPENING_PRICE_CONCURRENCY) {
+        for (let i = 0; i < holdings.length; i += PRICE_LOOKUP_CONCURRENCY) {
             const marks = await Promise.all(
-                holdings.slice(i, i + OPENING_PRICE_CONCURRENCY).map(async ([token_id, shares]) => {
-                    const history = await services.clob.fetch_price_history(token_id, {
-                        startTs: start,
-                        endTs: end + 1,
-                        fidelity: 5,
-                    });
-                    let latest: PriceHistoryPoint | undefined;
-                    for (const point of history) {
-                        if (
-                            point.t >= start &&
-                            point.t <= end &&
-                            point.p >= 0 &&
-                            point.p <= 1 &&
-                            (!latest || point.t > latest.t)
-                        ) {
-                            latest = point;
-                        }
-                    }
-                    const mark = PortfolioService.bid_price_cents(latest?.p ?? null);
+                holdings.slice(i, i + PRICE_LOOKUP_CONCURRENCY).map(async ([token_id, shares]) => {
+                    const mark = await price_cents(token_id);
                     return mark === null ? null : shares * mark;
                 }),
             );
@@ -310,6 +321,38 @@ export default class PortfolioService {
             }
         }
         return total;
+    }
+
+    private static async opening_price_cents(
+        token_id: string,
+        cutoff: number,
+    ): Promise<number | null> {
+        const end = Math.floor(cutoff / 1_000);
+        const start = end - OPENING_PRICE_LOOKBACK_SECONDS;
+        let history: PriceHistoryPoint[];
+        try {
+            history = await services.clob.fetch_price_history(token_id, {
+                startTs: start,
+                endTs: end + 1,
+                fidelity: 5,
+            });
+        } catch (err) {
+            console.warn("[portfolio/opening-price] price history unavailable", token_id, err);
+            return null;
+        }
+        let latest: PriceHistoryPoint | undefined;
+        for (const point of history) {
+            if (
+                point.t >= start &&
+                point.t <= end &&
+                point.p >= 0 &&
+                point.p <= 1 &&
+                (!latest || point.t > latest.t)
+            ) {
+                latest = point;
+            }
+        }
+        return PortfolioService.bid_price_cents(latest?.p ?? null);
     }
 
     private static async fetch_user_fills(user_id: string): Promise<FillRow[]> {
