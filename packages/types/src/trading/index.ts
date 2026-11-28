@@ -104,6 +104,11 @@ export interface MarketDTO {
   tags: string[];
 }
 
+export interface MarketDetailDTO extends MarketDTO {
+  /** A trading pause can come from the market status or the exposure guard. */
+  tradingPause: { reason: string | null } | null;
+}
+
 /** Pushed by the server WS layer when a market transitions to RESOLVED.
  *  Lets every open client (anyone who has the event page open) flip
  *  immediately to the "Claim payout" UI without polling. Fires twice

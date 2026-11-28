@@ -1,6 +1,6 @@
 import type { Request, Response } from "express";
 import { prisma } from "@solmarket/database";
-import { ListingStatus, type MarketDTO, type MarketStatus, type Outcome } from "@solmarket/types";
+import { ListingStatus, MarketStatus, type MarketDetailDTO, type Outcome } from "@solmarket/types";
 import ResponseWriter from "../../services/service.response";
 
 export default class GetMarketByIdController {
@@ -13,7 +13,11 @@ export default class GetMarketByIdController {
         try {
             const listing = await prisma.listing.findUnique({
                 where: { marketId: id },
-                include: { market: { include: { polymarket: true } } },
+                include: {
+                    market: {
+                        include: { polymarket: true, exposure: { select: { paused: true } } },
+                    },
+                },
             });
 
             if (
@@ -37,12 +41,16 @@ export default class GetMarketByIdController {
             });
             const claimable =
                 resolver_row?.stage === "SOLANA_RESOLVED" || resolver_row?.stage === "REDEEMED";
-            const dto: MarketDTO = {
+            const dto: MarketDetailDTO = {
                 id: m.id,
                 name: m.name,
                 description: m.description,
                 endAt: m.endAt.toISOString(),
                 status: m.status as MarketStatus,
+                tradingPause:
+                    m.status === MarketStatus.PAUSED || m.exposure?.paused
+                        ? { reason: m.pausedReason }
+                        : null,
                 polyMarketId: m.polyMarketId,
                 yesTokenId: p.yesTokenId,
                 noTokenId: p.noTokenId,

@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { devtools } from 'zustand/middleware';
-import type { Market, Listing, MarketDTO, PolyMarket } from '@solmarket/types';
+import type { Market, Listing, MarketDetailDTO, PolyMarket } from '@solmarket/types';
 import { MarketStatus, Outcome } from '@solmarket/types';
 
 // Shape we actually display: Market + its relations flattened
@@ -11,6 +11,7 @@ export interface MarketEntry {
     solanaMarketPda: string | null;
     polyMarketId: string;
     status: MarketStatus;
+    tradingPause: MarketDetailDTO['tradingPause'];
     winningOutcome: Outcome | null;
     endAt: Date;
     resolvedAt: Date | null;
@@ -40,6 +41,7 @@ function toMarketEntry(
         solanaMarketPda: m.solanaMarketPda,
         polyMarketId: m.polyMarketId,
         status: m.status,
+        tradingPause: null,
         winningOutcome: m.winningOutcome,
         endAt: m.endAt,
         resolvedAt: m.resolvedAt,
@@ -57,7 +59,7 @@ function toMarketEntry(
     };
 }
 
-function dto_to_market_entry(m: MarketDTO): MarketEntry {
+function dto_to_market_entry(m: MarketDetailDTO): MarketEntry {
     return {
         id: m.id,
         name: m.name,
@@ -65,6 +67,7 @@ function dto_to_market_entry(m: MarketDTO): MarketEntry {
         solanaMarketPda: m.solanaMarketPda,
         polyMarketId: m.polyMarketId,
         status: m.status,
+        tradingPause: m.tradingPause ?? null,
         winningOutcome: m.winningOutcome,
         endAt: new Date(m.endAt),
         resolvedAt: m.resolvedAt ? new Date(m.resolvedAt) : null,
@@ -88,7 +91,7 @@ interface MarketsState {
 
     // Actions
     hydrate: (markets: (Market & { polymarket?: PolyMarket; listing?: Listing | null })[]) => void;
-    upsert_one: (market: MarketDTO) => void;
+    upsert_one: (market: MarketDetailDTO) => void;
     setFetchStatus: (s: MarketsState['fetchStatus'], error?: string) => void;
     /** Called when a MARKET_STATUS_CHANGE WS event arrives */
     applyStatusChange: (marketId: string, status: MarketStatus) => void;
@@ -139,6 +142,18 @@ export const useMarketsStore = create<MarketsState>()(
                 set(
                     (s) => {
                         const entry = dto_to_market_entry(market);
+                        const prev = s.byId[entry.id];
+                        // A detail request can return an older snapshot than MARKET_RESOLVED.
+                        // A resolved market with a known winner is terminal.
+                        if (
+                            prev?.status === MarketStatus.RESOLVED &&
+                            prev.winningOutcome !== null
+                        ) {
+                            entry.status = prev.status;
+                            entry.winningOutcome ??= prev.winningOutcome;
+                            entry.resolvedAt ??= prev.resolvedAt;
+                            entry.claimable ||= prev.claimable;
+                        }
                         const byId = { ...s.byId, [entry.id]: entry };
                         const ids = s.ids.includes(entry.id) ? s.ids : [...s.ids, entry.id];
                         return { byId, ids };
