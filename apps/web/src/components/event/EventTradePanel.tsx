@@ -50,6 +50,17 @@ function TradingUnavailable({ title, reason }: { title: string; reason: string }
     );
 }
 
+function pause_reason(reason: string | null | undefined): string {
+    switch (reason) {
+        case 'UMA_DISPUTE':
+            return 'Trading is paused while a Polymarket UMA dispute is being resolved.';
+        case 'HEDGE_FAILURE':
+            return 'Trading is paused because we could not complete a market hedge.';
+        default:
+            return 'Buying and selling are temporarily paused for this market.';
+    }
+}
+
 export default function EventTradePanel({ market, tradingPause }: Props): JSX.Element {
     usePortfolioSync();
 
@@ -69,11 +80,7 @@ export default function EventTradePanel({ market, tradingPause }: Props): JSX.El
             ) : is_paused ? (
                 <TradingUnavailable
                     title="Market paused"
-                    reason={
-                        tradingPause?.reason === 'UMA_DISPUTE'
-                            ? 'Trading is paused while a Polymarket UMA dispute is being resolved.'
-                            : 'Buying and selling are temporarily paused for this market.'
-                    }
+                    reason={pause_reason(tradingPause?.reason)}
                 />
             ) : has_ended && market.kind === 'FAST_MOVING' ? (
                 <AwaitingResolutionPanel />

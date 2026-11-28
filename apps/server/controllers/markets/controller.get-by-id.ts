@@ -49,7 +49,10 @@ export default class GetMarketByIdController {
                 status: m.status as MarketStatus,
                 tradingPause:
                     m.status === MarketStatus.PAUSED || m.exposure?.paused
-                        ? { reason: m.pausedReason }
+                        ? {
+                              reason:
+                                  m.pausedReason ?? (m.exposure?.paused ? "HEDGE_FAILURE" : null),
+                          }
                         : null,
                 polyMarketId: m.polyMarketId,
                 yesTokenId: p.yesTokenId,
