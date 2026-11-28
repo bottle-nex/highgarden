@@ -57,7 +57,9 @@ interface PortfolioHolding {
     outcome: FillRow["outcome"];
     tokenId: string;
     openingShares: number;
+    openingCostCents: number;
     shares: number;
+    claimedInRange: boolean;
 }
 
 export default class PortfolioService {
@@ -157,6 +159,7 @@ export default class PortfolioService {
             [
                 prisma.fill.findMany({
                     where,
+                    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
                     select: {
                         marketId: true,
                         outcome: true,
@@ -196,13 +199,21 @@ export default class PortfolioService {
                     outcome: fill.outcome,
                     tokenId: fill.outcome === "YES" ? yesTokenId : noTokenId,
                     openingShares: 0,
+                    openingCostCents: 0,
                     shares: 0,
+                    claimedInRange: false,
                 };
                 holdings.set(key, holding);
             }
             const shares = fill.side === "BUY" ? fill.size : -fill.size;
             holding.shares += shares;
             if (cutoff !== null && fill.createdAt.getTime() < cutoff) {
+                if (shares > 0) {
+                    holding.openingCostCents += shares * fill.price;
+                } else if (holding.openingShares > 0) {
+                    holding.openingCostCents *=
+                        Math.max(0, holding.openingShares + shares) / holding.openingShares;
+                }
                 holding.openingShares += shares;
             } else {
                 total_cents -= shares * fill.price;
@@ -216,6 +227,7 @@ export default class PortfolioService {
             if (cutoff !== null && claim.createdAt.getTime() < cutoff) {
                 if (holding) holding.openingShares = 0;
             } else {
+                if (holding) holding.claimedInRange = true;
                 total_cents += claim.payoutCents;
             }
         }
@@ -235,7 +247,14 @@ export default class PortfolioService {
                 total_cents += shares * mark;
             }
             if (cutoff === null || openingShares <= 0) continue;
-            if (settlement !== null && market.resolvedAt && market.resolvedAt.getTime() < cutoff) {
+            if (holding.claimedInRange) {
+                // Redemption closes this outcome. Recognize the gain against its cost basis.
+                total_cents -= holding.openingCostCents;
+            } else if (
+                settlement !== null &&
+                market.resolvedAt &&
+                market.resolvedAt.getTime() < cutoff
+            ) {
                 total_cents -= openingShares * settlement;
             } else {
                 opening_shares.set(tokenId, (opening_shares.get(tokenId) ?? 0) + openingShares);
@@ -250,7 +269,7 @@ export default class PortfolioService {
             if (opening_value === null) return { totalCents: null };
             total_cents -= opening_value;
         }
-        return { totalCents: total_cents };
+        return { totalCents: Math.round(total_cents) };
     }
 
     private static async opening_value_cents(
