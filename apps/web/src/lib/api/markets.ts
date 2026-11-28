@@ -1,4 +1,5 @@
 import type {
+    MarketDetailDTO,
     MarketDTO,
     NewsArticleDTO,
     OrderBookSnapshotDTO,
@@ -31,9 +32,14 @@ export async function fetchPublicMarkets(tags?: string[]): Promise<MarketDTO[]> 
     return promise;
 }
 
-export async function fetch_market_by_id(id: string): Promise<MarketDTO | null> {
+export async function fetch_market_by_id(
+    id: string,
+    signal?: AbortSignal,
+): Promise<MarketDetailDTO | null> {
     try {
-        const { data } = await apiClient.get(`/markets/${id}`);
+        const { data } = await apiClient.get<{ data: MarketDetailDTO }>(`/markets/${id}`, {
+            signal,
+        });
         return data?.data ?? null;
     } catch {
         return null;

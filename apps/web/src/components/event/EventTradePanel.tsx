@@ -1,7 +1,7 @@
 'use client';
-import { JSX, useEffect, useState } from 'react';
+import { JSX, useCallback, useSyncExternalStore } from 'react';
 import { motion } from 'motion/react';
-import type { MarketDTO } from '@solmarket/types';
+import type { MarketDetailDTO, MarketDTO } from '@solmarket/types';
 import { usePortfolioSync } from '@/hooks/usePortfolioSync';
 import ResolvedPanel from './ResolvedPanel';
 import AwaitingResolutionPanel from './AwaitingResolutionPanel';
@@ -9,48 +9,64 @@ import TradeForm from './TradeForm';
 
 interface Props {
     market: MarketDTO;
+    tradingPause?: MarketDetailDTO['tradingPause'];
 }
 
-/**
- * Fast-moving markets need to flip from "open trading" into "awaiting
- * resolution" the moment their slot's `endAt` passes — but we can't read
- * `Date.now()` during render (impure). This hook returns whether the slot
- * has ended and schedules a single `setTimeout` to flip it the instant the
- * wall-clock crosses `endAt`, so the panel transitions without requiring
- * an external re-render.
- */
-function useSlotEnded(end_at: string | Date | null | undefined, enabled: boolean): boolean {
-    const [ended, set_ended] = useState<boolean>(false);
+// Browsers store timeout delays as signed 32-bit integers.
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+const get_server_snapshot = () => false;
 
-    useEffect(() => {
-        if (!enabled || end_at == null) return;
-        const target = new Date(end_at).getTime();
-        const delay = Math.max(0, target - Date.now());
-        // setState lives in the timer callback (not the effect body) so the
-        // "no synchronous setState in effects" lint rule is satisfied. A
-        // 0ms timeout covers the already-past case in the same way.
-        const timer = setTimeout(() => set_ended(true), delay);
-        return () => clearTimeout(timer);
-    }, [end_at, enabled]);
+function useMarketEnded(end_at: string, enabled: boolean): boolean {
+    const deadline = Date.parse(end_at);
+    const get_snapshot = useCallback(() => enabled && deadline <= Date.now(), [deadline, enabled]);
+    const subscribe = useCallback(
+        (on_change: () => void) => {
+            if (!enabled || !Number.isFinite(deadline)) return () => {};
 
-    // Gate by `enabled` at read-time so the caller can flip the question off
-    // (e.g. market becomes RESOLVED) without us having to reset state from
-    // inside the effect.
-    return enabled && ended;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            function schedule() {
+                const remaining = deadline - Date.now();
+                if (remaining <= 0) {
+                    on_change();
+                } else {
+                    timer = setTimeout(schedule, Math.min(remaining, MAX_TIMEOUT_MS));
+                }
+            }
+            schedule();
+            return () => clearTimeout(timer);
+        },
+        [deadline, enabled],
+    );
+
+    return useSyncExternalStore(subscribe, get_snapshot, get_server_snapshot);
 }
 
-export default function EventTradePanel({ market }: Props): JSX.Element {
+function TradingUnavailable({ title, reason }: { title: string; reason: string }): JSX.Element {
+    return (
+        <div role="status" className="px-5 py-6">
+            <div className="text-[10px] tracking-[0.2em] uppercase text-amber-300/80">{title}</div>
+            <p className="text-[13px] text-white/85 mt-1">{reason}</p>
+        </div>
+    );
+}
+
+function pause_reason(reason: string | null | undefined): string {
+    switch (reason) {
+        case 'UMA_DISPUTE':
+            return 'Trading is paused while a Polymarket UMA dispute is being resolved.';
+        case 'HEDGE_FAILURE':
+            return 'Trading is paused because we could not complete a market hedge.';
+        default:
+            return 'Buying and selling are temporarily paused for this market.';
+    }
+}
+
+export default function EventTradePanel({ market, tradingPause }: Props): JSX.Element {
     usePortfolioSync();
 
     const is_resolved = market.status === 'RESOLVED';
-    // Intermediate state: slot's wall-clock window has passed but the
-    // server hasn't recorded a resolution yet. For fast-moving markets
-    // we collapse on-chain resolve into the same poll tick (see
-    // hedger/market-status/poller), so this window is typically a few
-    // seconds — but we still render a distinct panel so the user
-    // doesn't see a stale Buy/Sell UI for a slot that's already ended.
-    const slot_ended = useSlotEnded(market.endAt, !is_resolved && market.kind === 'FAST_MOVING');
-    const is_awaiting_resolution = !is_resolved && market.kind === 'FAST_MOVING' && slot_ended;
+    const is_paused = market.status === 'PAUSED' || Boolean(tradingPause);
+    const has_ended = useMarketEnded(market.endAt, !is_resolved);
 
     return (
         <motion.aside
@@ -61,8 +77,18 @@ export default function EventTradePanel({ market }: Props): JSX.Element {
         >
             {is_resolved ? (
                 <ResolvedPanel market={market} />
-            ) : is_awaiting_resolution ? (
+            ) : is_paused ? (
+                <TradingUnavailable
+                    title="Market paused"
+                    reason={pause_reason(tradingPause?.reason)}
+                />
+            ) : has_ended && market.kind === 'FAST_MOVING' ? (
                 <AwaitingResolutionPanel />
+            ) : has_ended ? (
+                <TradingUnavailable
+                    title="Market ended"
+                    reason="Buying and selling closed when the market reached its end time."
+                />
             ) : (
                 <TradeForm market={market} />
             )}

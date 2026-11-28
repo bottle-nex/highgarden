@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { HiArrowLeft } from 'react-icons/hi2';
-import type { MarketDTO } from '@solmarket/types';
+import type { MarketDetailDTO } from '@solmarket/types';
 import { Outcome } from '@solmarket/types';
 import { fetch_market_by_id, fetch_market_orderbook } from '@/lib/api/markets';
 import { selectMarketById, useMarketsStore } from '@/store/markets/useMarketsStore';
@@ -44,7 +44,7 @@ function format_close_label(iso: string): string {
 type State =
     | { status: 'loading' }
     | { status: 'not_found' }
-    | { status: 'ready'; market: MarketDTO };
+    | { status: 'ready'; market: MarketDetailDTO };
 
 export default function EventDetail({ id }: { id: string }) {
     const [state, set_state] = useState<State>({ status: 'loading' });
@@ -95,25 +95,23 @@ export default function EventDetail({ id }: { id: string }) {
     );
 }
 
-function Body({ market }: { market: MarketDTO }) {
+function Body({ market }: { market: MarketDetailDTO }) {
     useSubscribeEventHandlers();
     useMarketStream(market.id);
 
-    // Subscribe to the live store entry. The initial fetch seeds it; the
-    // WS `MARKET_RESOLVED` handler flips status + winningOutcome when the
-    // resolver lands on-chain — that's the signal that drives the trade
-    // panel from Buy/Sell to "Claim payout" without a page reload.
+    // The detail fetch supplies pause data and the resolution broadcast
+    // can update outcome and claimability between refreshes.
     const live = useMarketsStore(selectMarketById(market.id));
-    const live_market = useMemo<MarketDTO>(() => {
+    const live_market = useMemo<MarketDetailDTO>(() => {
         if (!live) return market;
         return {
             ...market,
             status: live.status,
+            tradingPause: live.tradingPause,
             winningOutcome: live.winningOutcome,
-            resolvedAt: live.resolvedAt?.toISOString() ?? market.resolvedAt,
-            // Claimable can only ever go OPEN→true (never regress), so
-            // keep the stronger of the two values when overlaying.
-            claimable: market.claimable || live.claimable,
+            endAt: live.endAt.toISOString(),
+            resolvedAt: live.resolvedAt?.toISOString() ?? null,
+            claimable: live.claimable,
         };
     }, [market, live]);
 
@@ -121,30 +119,29 @@ function Body({ market }: { market: MarketDTO }) {
     const [is_title_stuck, set_is_title_stuck] = useState(false);
     const sticky_title_ref = useRef<HTMLDivElement>(null);
 
-    // Catch-up poller for the "slot ended but the user's WS missed the
-    // MARKET_RESOLVED broadcast" case (tab was backgrounded, brief
-    // disconnect, etc). We poll the REST endpoint every 3 seconds
-    // while:
-    //   • the slot's wall-clock window has passed, AND
-    //   • either status is still OPEN, OR status is RESOLVED but
-    //     claimable hasn't flipped to true yet
-    // ...so we eventually pick up the DB write and then the on-chain
-    // confirmation without depending on the WS. Stops itself the moment
-    // both transitions are reflected in the live store.
-    const needs_catchup_poll =
-        live_market.kind === 'FAST_MOVING' &&
-        // eslint-disable-next-line react-hooks/purity
-        new Date(live_market.endAt).getTime() < Date.now() &&
-        (live_market.status !== 'RESOLVED' || !live_market.claimable);
+    // Poll for pauses, reopenings, and any missed resolution broadcasts.
+    const is_settled =
+        live_market.status === 'RESOLVED' &&
+        live_market.winningOutcome !== null &&
+        live_market.claimable;
     useEffect(() => {
-        if (!needs_catchup_poll) return;
-        const id = setInterval(() => {
-            void fetch_market_by_id(market.id).then((m) => {
-                if (m) useMarketsStore.getState().upsert_one(m);
-            });
+        if (is_settled) return;
+        const controller = new AbortController();
+        let in_flight = false;
+        const id = setInterval(async () => {
+            if (in_flight) return;
+            in_flight = true;
+            const update = await fetch_market_by_id(market.id, controller.signal);
+            in_flight = false;
+            if (update && !controller.signal.aborted) {
+                useMarketsStore.getState().upsert_one(update);
+            }
         }, 3_000);
-        return () => clearInterval(id);
-    }, [needs_catchup_poll, market.id]);
+        return () => {
+            clearInterval(id);
+            controller.abort();
+        };
+    }, [is_settled, market.id]);
 
     useEffect(() => {
         const el = sticky_title_ref.current;
@@ -213,7 +210,7 @@ function Body({ market }: { market: MarketDTO }) {
                             <EventPriceChart
                                 marketId={market.id}
                                 volumeLabel={format_usd(market.volume24hUsd)}
-                                closeLabel={format_close_label(market.endAt)}
+                                closeLabel={format_close_label(live_market.endAt)}
                                 delta24hPct={delta24h}
                                 onLoaded={handle_chart_loaded}
                                 fastSeriesKey={live_market.fastSeriesKey}
@@ -238,7 +235,10 @@ function Body({ market }: { market: MarketDTO }) {
                 <div className="contents lg:flex lg:flex-col lg:gap-3 lg:sticky lg:top-24 lg:h-[calc(100vh-6rem)]">
                     <div className="order-3 lg:order-0 space-y-3">
                         <EventGoLiveBanner market={live_market} />
-                        <EventTradePanel market={live_market} />
+                        <EventTradePanel
+                            market={live_market}
+                            tradingPause={live_market.tradingPause}
+                        />
                     </div>
                     <div className="custom-scrollbar order-5 lg:order-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
                         <EventNews marketId={market.id} />
