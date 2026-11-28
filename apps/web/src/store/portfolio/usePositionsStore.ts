@@ -7,6 +7,7 @@ interface PositionsState {
     positions: PositionDTO[];
     loading: boolean;
     error: string | null;
+    revision: number;
 
     hydrate: (positions: PositionDTO[]) => void;
     setLoading: (v: boolean) => void;
@@ -30,6 +31,7 @@ export const usePositionsStore = create<PositionsState>()(
             positions: [],
             loading: false,
             error: null,
+            revision: 0,
 
             hydrate: (positions) =>
                 set({ positions, loading: false, error: null }, false, 'positions/hydrate'),
@@ -39,6 +41,7 @@ export const usePositionsStore = create<PositionsState>()(
             applyFill: (fill) =>
                 set(
                     (s) => {
+                        const revision = s.revision + 1;
                         const idx = s.positions.findIndex(
                             (p) => p.marketId === fill.marketId && p.outcome === fill.outcome,
                         );
@@ -60,12 +63,13 @@ export const usePositionsStore = create<PositionsState>()(
                             // Position fully closed — drop the row.
                             return {
                                 positions: s.positions.filter((_, i) => i !== idx),
+                                revision,
                             };
                         }
 
                         if (!existing) {
                             // Optimistic skeleton — server refresh will fill in market metadata.
-                            return s;
+                            return { revision };
                         }
 
                         const updated: PositionDTO = {
@@ -81,7 +85,7 @@ export const usePositionsStore = create<PositionsState>()(
                         };
                         const next = s.positions.slice();
                         next[idx] = updated;
-                        return { positions: next };
+                        return { positions: next, revision };
                     },
                     false,
                     'positions/applyFill',
@@ -93,6 +97,7 @@ export const usePositionsStore = create<PositionsState>()(
                         positions: s.positions.filter(
                             (p) => !(p.marketId === marketId && p.outcome === outcome),
                         ),
+                        revision: s.revision + 1,
                     }),
                     false,
                     'positions/applyClaim',
