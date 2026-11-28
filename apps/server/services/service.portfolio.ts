@@ -10,7 +10,7 @@ import {
     MarketStatus,
 } from "@solmarket/types";
 import { services } from "../index";
-import SpreadService from "./service.spread";
+import { ENV } from "../config/config.env";
 
 const FILL_HISTORY_LIMIT = 100;
 const DAY_MS = 86_400_000;
@@ -342,9 +342,10 @@ export default class PortfolioService {
     }
 
     private static bid_price_cents(price: number | null): number | null {
-        const shifted = SpreadService.shift_top(price, "BID");
-        if (shifted === null) return null;
-        return Math.round(shifted * 100);
+        if (price === null || !Number.isFinite(price) || price < 0 || price > 1) return null;
+        const cents = Math.round(price * 100 - Math.max(0, ENV.SERVER_QUOTE_SPREAD_CENTS));
+        // Match the executable sell-price bounds.
+        return Math.max(1, Math.min(99, cents));
     }
 
     private static settlement_price_cents(status: PositionStatus): number | null {
