@@ -51,18 +51,13 @@ export default class WithdrawalPoller {
             select: {
                 id: true,
                 txSignature: true,
-                blockhashSlot: true,
                 lastValidBlockHeight: true,
             },
         });
         if (!rows.length) return;
 
         const signed = rows.flatMap((row) => {
-            if (
-                !row.txSignature ||
-                row.blockhashSlot === null ||
-                row.lastValidBlockHeight === null
-            ) {
+            if (!row.txSignature || row.lastValidBlockHeight === null) {
                 console.error("[withdrawal-poller] missing transaction metadata", row.id);
                 return [];
             }
@@ -70,7 +65,6 @@ export default class WithdrawalPoller {
                 {
                     id: row.id,
                     signature: row.txSignature,
-                    blockhashSlot: row.blockhashSlot,
                     lastValidBlockHeight: row.lastValidBlockHeight,
                 },
             ];
@@ -103,22 +97,11 @@ export default class WithdrawalPoller {
                 expired.map((row) => row.signature),
                 { searchTransactionHistory: true },
             );
-            // A null result only proves expiry if the lookup saw the finalized
-            // root and the RPC still has ledger history from the signing slot.
-            const first_slot =
-                history.value.includes(null) && history.context.slot >= root.absoluteSlot
-                    ? await connection.getFirstAvailableBlock()
-                    : null;
+            // An archival lookup can return null even if the transfer landed.
             for (const [i, row] of expired.entries()) {
                 const status = history.value[i];
                 if (status?.confirmationStatus === "finalized") {
                     await this.settle(row.id, status);
-                } else if (
-                    status === null &&
-                    first_slot !== null &&
-                    first_slot <= row.blockhashSlot
-                ) {
-                    await this.settle(row.id, null);
                 }
             }
         } finally {
@@ -133,9 +116,9 @@ export default class WithdrawalPoller {
         }
     }
 
-    private async settle(id: string, result: SignatureStatus | null): Promise<void> {
+    private async settle(id: string, result: SignatureStatus): Promise<void> {
         const failureCode: WithdrawalFailure | null =
-            result === null ? "EXPIRED" : result.err === null ? null : "TRANSACTION_FAILED";
+            result.err === null ? null : "TRANSACTION_FAILED";
         await prisma.withdrawal.updateMany({
             where: { id, status: "PROCESSING" },
             data: { status: failureCode ? "FAILED" : "COMPLETED", failureCode },
