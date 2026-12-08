@@ -11,19 +11,17 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { Input } from '@/components/ui/input';
 import { useWalletBalance } from '@/hooks/useWalletBalance';
 import { useWithdrawToWallet } from '@/hooks/useWithdrawToWallet';
+import { solana_explorer_transaction } from '@/lib/solana/network';
 import { cn } from '@/lib/utils';
-
-const SOLSCAN_BASE = 'https://solscan.io/tx/';
+import {
+    format_withdrawal_amount,
+    shorten_withdrawal_address as shorten,
+} from '@/utils/withdrawals';
 
 const usd_fmt = new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: 'USD',
 });
-
-function shorten(addr: string): string {
-    if (addr.length <= 16) return addr;
-    return `${addr.slice(0, 8)}…${addr.slice(-8)}`;
-}
 
 function parse_amount(raw: string): number | null {
     const trimmed = raw.trim();
@@ -49,7 +47,7 @@ interface WithdrawDialogProps {
 
 export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.Element {
     const wallet = useWalletBalance({ enabled: true });
-    const { phase, error, last_signature, withdraw, reset } = useWithdrawToWallet();
+    const { phase, error, result, withdraw, check, reset } = useWithdrawToWallet();
 
     const measure_ref = useRef<HTMLDivElement>(null);
     const [content_height, set_content_height] = useState<number | 'auto'>('auto');
@@ -68,11 +66,6 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
 
     const [destination, set_destination] = useState('');
     const [amount_input, set_amount_input] = useState('');
-    // Captured at submit time so the success toast can echo the exact amount
-    // the user just sent, even after the input is cleared on "Withdraw again".
-    const [last_amount_sent, set_last_amount_sent] = useState<number | null>(null);
-    const [last_destination_sent, set_last_destination_sent] = useState<string | null>(null);
-
     const network_label = wallet.data?.network ?? 'Solana';
     const balance = wallet.data?.usdcBalance.uiAmount ?? 0;
     const balance_text = usd_fmt.format(balance);
@@ -86,7 +79,7 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
     const parsed_amount = parse_amount(amount_input);
     const insufficient = parsed_amount !== null && parsed_amount > balance;
 
-    const in_flight = phase === 'submitting';
+    const in_flight = phase === 'submitting' || phase === 'processing' || phase === 'checking';
     const can_submit =
         is_valid_solana_address(trimmed_dest) &&
         !is_self_send &&
@@ -95,21 +88,18 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
         !insufficient &&
         !in_flight;
 
-    const wallet_refetch = wallet.refetch;
+    const explorer =
+        result?.status === 'COMPLETED' && result.txSignature && result.genesisHash
+            ? solana_explorer_transaction(result.txSignature, result.genesisHash)
+            : null;
 
     useEffect(() => {
-        if (phase === 'success' && last_signature) {
-            const amount_text =
-                last_amount_sent !== null ? usd_fmt.format(last_amount_sent) : 'USDC';
-            const dest_text = last_destination_sent ? shorten(last_destination_sent) : '';
-            toast.success(`Sent ${amount_text}`, {
-                description: dest_text
-                    ? `To ${dest_text} · Tx ${shorten(last_signature)}`
-                    : `Tx ${shorten(last_signature)}`,
+        if (phase === 'success' && result) {
+            toast.success(`Sent ${format_withdrawal_amount(result.amount)}`, {
+                description: `To ${shorten(result.destination)}`,
             });
-            void wallet_refetch();
         }
-    }, [phase, last_signature, last_amount_sent, last_destination_sent, wallet_refetch]);
+    }, [phase, result]);
 
     useEffect(() => {
         if (phase === 'error' && error) {
@@ -121,6 +111,12 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
         switch (phase) {
             case 'submitting':
                 return 'Sending…';
+            case 'processing':
+                return 'Processing…';
+            case 'checking':
+                return 'Checking…';
+            case 'uncertain':
+                return 'Check withdrawal';
             case 'success':
                 return 'Withdraw again';
             default:
@@ -133,6 +129,7 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
     const handle_paste = async () => {
         try {
             const text = await navigator.clipboard.readText();
+            reset();
             set_destination(text.trim());
         } catch {
             toast.error('Could not access clipboard');
@@ -140,15 +137,17 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
     };
 
     const handle_submit = () => {
+        if (phase === 'uncertain') {
+            void check();
+            return;
+        }
         if (phase === 'success') {
             reset();
             set_destination('');
             set_amount_input('');
             return;
         }
-        if (parsed_amount !== null && is_valid_solana_address(trimmed_dest)) {
-            set_last_amount_sent(parsed_amount);
-            set_last_destination_sent(trimmed_dest);
+        if (can_submit && parsed_amount !== null) {
             void withdraw({ destination: trimmed_dest, ui_amount: parsed_amount });
         }
     };
@@ -169,11 +168,11 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
                         style={{ overflow: 'hidden' }}
                     >
                         <div ref={measure_ref}>
-                            <div className="space-y-3">
+                            <fieldset className="space-y-3" disabled={in_flight}>
                                 <DestinationInput
                                     value={destination}
                                     on_change={(v) => {
-                                        if (phase === 'success' || phase === 'error') reset();
+                                        if (phase !== 'idle') reset();
                                         set_destination(v);
                                     }}
                                     on_paste={handle_paste}
@@ -184,38 +183,45 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
                                 <AmountInput
                                     value={amount_input}
                                     on_change={(v) => {
-                                        if (phase === 'success' || phase === 'error') reset();
+                                        if (phase !== 'idle') reset();
                                         set_amount_input(v);
                                     }}
-                                    on_max={() =>
-                                        set_amount_input(balance > 0 ? String(balance) : '')
-                                    }
+                                    on_max={() => {
+                                        if (phase !== 'idle') reset();
+                                        set_amount_input(balance > 0 ? String(balance) : '');
+                                    }}
                                     max_disabled={balance <= 0}
                                 />
 
                                 <PresetChips
                                     disabled={balance <= 0}
                                     on_pick={(amt) => {
-                                        if (phase === 'success' || phase === 'error') reset();
+                                        if (phase !== 'idle') reset();
                                         set_amount_input(String(amt));
                                     }}
                                 />
 
                                 <StatusLine
-                                    insufficient={insufficient}
+                                    insufficient={
+                                        insufficient && (phase === 'idle' || phase === 'error')
+                                    }
                                     error={error}
-                                    success_signature={phase === 'success' ? last_signature : null}
+                                    processing={phase === 'processing'}
+                                    explorer={explorer}
+                                    signature={result?.txSignature ?? null}
                                 />
 
                                 <Button
                                     type="button"
-                                    disabled={!can_submit && phase !== 'success'}
+                                    disabled={
+                                        !can_submit && phase !== 'success' && phase !== 'uncertain'
+                                    }
                                     onClick={handle_submit}
                                     className="w-full h-12 rounded-full text-[15px] font-semibold tracking-wide text-white hover:text-white border border-white/6 shadow-[0_2px_10px_-2px_rgba(0,0,0,0.55),inset_0_1px_0_0_rgba(255,255,255,0.05)] disabled:cursor-not-allowed transition-all duration-200 bg-[#0394fc] hover:bg-[#21a3ff]"
                                 >
                                     {submit_label}
                                 </Button>
-                            </div>
+                            </fieldset>
                         </div>
                     </motion.div>
 
@@ -381,28 +387,35 @@ function PresetChips({
 interface StatusLineProps {
     insufficient: boolean;
     error: string | null;
-    success_signature: string | null;
+    processing: boolean;
+    explorer: string | null;
+    signature: string | null;
 }
 
-function StatusLine({ insufficient, error, success_signature }: StatusLineProps) {
-    if (!insufficient && !error && !success_signature) return null;
+function StatusLine({ insufficient, error, processing, explorer, signature }: StatusLineProps) {
+    if (!insufficient && !error && !processing && !explorer) return null;
     return (
-        <div className="px-1 text-xs">
+        <div className="px-1 text-xs" role="status">
             {insufficient && (
                 <p className="text-destructive">Amount exceeds your available balance</p>
             )}
             {error && <p className="text-destructive">{error}</p>}
-            {success_signature && (
+            {processing && (
+                <p className="text-white/60">
+                    Processing on Solana. You can follow this withdrawal in Portfolio History.
+                </p>
+            )}
+            {explorer && signature && (
                 <p className="flex items-center gap-1.5 text-emerald-400">
                     <PiCheckCircle className="size-3.5" />
                     Sent ·{' '}
                     <a
-                        href={`${SOLSCAN_BASE}${success_signature}`}
+                        href={explorer}
                         target="_blank"
                         rel="noreferrer"
                         className="font-mono underline decoration-dotted underline-offset-2 hover:text-emerald-300"
                     >
-                        {shorten(success_signature)}
+                        {shorten(signature)}
                     </a>
                 </p>
             )}

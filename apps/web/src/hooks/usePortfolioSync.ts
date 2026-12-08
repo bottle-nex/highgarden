@@ -1,11 +1,13 @@
 'use client';
 import { useEffect } from 'react';
+import { useWithdrawalSync } from './useWithdrawalSync';
 import portfolio_api from '@/lib/api/portfolio';
 import { usePositionsStore } from '@/store/portfolio/usePositionsStore';
 import { useFillsStore } from '@/store/portfolio/useFillsStore';
 import { useUserSessionStore } from '@/store/user/useUserSessionStore';
 
 export function usePortfolioSync(): void {
+    useWithdrawalSync();
     const session = useUserSessionStore((s) => s.session);
     const hydrate_positions = usePositionsStore((s) => s.hydrate);
     const set_pos_loading = usePositionsStore((s) => s.setLoading);

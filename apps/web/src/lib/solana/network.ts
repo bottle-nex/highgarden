@@ -49,3 +49,19 @@ if (typeof window !== 'undefined' && SOLANA_NETWORK_LABEL === 'mainnet-beta') {
         '[network] Frontend is on MAINNET — if you intended devnet, set NEXT_PUBLIC_SOLANA_RPC_URL in apps/web/.env and restart `next dev`.',
     );
 }
+
+const EXPLORER_CLUSTERS: Readonly<Record<string, string>> = {
+    EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG: 'devnet',
+    '4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY': 'testnet',
+    '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d': 'mainnet-beta',
+};
+
+export function solana_explorer_transaction(signature: string, genesis_hash: string): string {
+    const url = new URL(`https://explorer.solana.com/tx/${encodeURIComponent(signature)}`);
+    const cluster = EXPLORER_CLUSTERS[genesis_hash];
+    if (cluster !== 'mainnet-beta') {
+        url.searchParams.set('cluster', cluster ?? 'custom');
+        if (!cluster) url.searchParams.set('customUrl', SOLANA_RPC_URL);
+    }
+    return url.toString();
+}

@@ -31,3 +31,25 @@ export interface FillDTO {
   txSig: string;
   createdAt: string;
 }
+
+export type WithdrawalStatus = "PROCESSING" | "COMPLETED" | "FAILED";
+
+export type WithdrawalFailure =
+  | "USER_NO_WALLET"
+  | "NO_USDC_ACCOUNT"
+  | "INSUFFICIENT_BALANCE"
+  | "PREPARATION_FAILED"
+  | "TRANSACTION_FAILED"
+  | "EXPIRED";
+
+export interface WithdrawalDTO {
+  id: string;
+  destination: string;
+  /** Decimal USDC amount with six fractional digits. */
+  amount: string;
+  status: WithdrawalStatus;
+  failureCode: WithdrawalFailure | null;
+  txSignature: string | null;
+  genesisHash: string | null;
+  createdAt: string;
+}

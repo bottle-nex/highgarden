@@ -14,6 +14,7 @@ import NonceSweeperService from "./service.nonce-sweeper";
 import TradeIdempotencyService from "./service.trade-idempotency";
 import CoinGeckoPriceFeed from "./service.price-feed";
 import SolDepositPoller from "./service.sol-deposit-poller";
+import WithdrawalPoller from "./service.withdrawal-poller";
 import RoundAnchorRecorder from "./service.round-anchor";
 import FastResolverService from "./service.fast-resolver";
 
@@ -31,6 +32,7 @@ export default class Services {
     public trade_idempotency!: TradeIdempotencyService;
     public price_feed!: CoinGeckoPriceFeed;
     public sol_deposit_poller!: SolDepositPoller;
+    public withdrawal_poller!: WithdrawalPoller;
     public round_anchor!: RoundAnchorRecorder;
     public fast_resolver!: FastResolverService;
 
@@ -48,11 +50,13 @@ export default class Services {
         this.trade_idempotency = new TradeIdempotencyService(this.redis);
         this.price_feed = new CoinGeckoPriceFeed();
         this.sol_deposit_poller = new SolDepositPoller(this.price_feed);
+        this.withdrawal_poller = new WithdrawalPoller();
         this.round_anchor = new RoundAnchorRecorder();
         this.fast_resolver = new FastResolverService(this.solana_admin, this.market_lifecycle);
         await this.token_index.start();
         this.nonce_sweeper.start();
         this.sol_deposit_poller.start();
+        this.withdrawal_poller.start();
         // Fire-and-forget: load_symbols hits Postgres and is non-critical to
         // boot. If it throws, the recorder logs and the request handler
         // serving /round-anchor will simply return 404 (no row).

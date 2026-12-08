@@ -16,14 +16,14 @@ const USDC_DECIMALS = 6;
 const USDC_DIVISOR = 10n ** BigInt(USDC_DECIMALS);
 
 let rpc_singleton: Rpc<SolanaRpcApi> | null = null;
-function get_rpc(): Rpc<SolanaRpcApi> {
+export function get_rpc(): Rpc<SolanaRpcApi> {
     if (!rpc_singleton) {
         rpc_singleton = createSolanaRpc(ENV.SERVER_SOLANA_RPC_URL);
     }
     return rpc_singleton;
 }
 
-function format_amount(raw: bigint): UsdcBalance {
+export function format_amount(raw: bigint): UsdcBalance {
     const whole = raw / USDC_DIVISOR;
     const frac = raw % USDC_DIVISOR;
     const frac_str = frac.toString().padStart(USDC_DECIMALS, "0");

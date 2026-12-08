@@ -1,6 +1,20 @@
-import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import {
-    createAssociatedTokenAccountInstruction,
+    getBase64EncodedWireTransaction,
+    getTransactionDecoder,
+    isSolanaError,
+    SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+    SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED,
+    type Base64EncodedWireTransaction,
+} from "@solana/kit";
+import {
+    Connection,
+    Keypair,
+    PublicKey,
+    Transaction,
+    TransactionInstruction,
+} from "@solana/web3.js";
+import {
+    createAssociatedTokenAccountIdempotentInstruction,
     createTransferInstruction,
     getAccount,
     getAssociatedTokenAddressSync,
@@ -8,12 +22,15 @@ import {
     TokenInvalidAccountOwnerError,
 } from "@solana/spl-token";
 import bs58 from "bs58";
-import { prisma } from "@solmarket/database";
+import { Prisma, prisma, type Withdrawal } from "@solmarket/database";
+import type { WithdrawalDTO, WithdrawalFailure } from "@solmarket/types";
 import { ENV } from "../config/config.env";
 import { decrypt_secret_key } from "./service.crypto";
+import { format_amount, get_rpc } from "./service.wallet";
 
 export interface WithdrawInput {
     userId: string;
+    requestId: string;
     /** Recipient wallet public key (base58). Tokens are sent to this owner's
      *  associated USDC token account, creating that ATA on the fly when
      *  it doesn't exist (admin keypair pays the ~0.002 SOL rent). */
@@ -23,22 +40,13 @@ export interface WithdrawInput {
     uiAmount: number;
 }
 
-export interface WithdrawResult {
-    txSignature: string;
-    destination: string;
-    uiAmount: number;
-    createdRecipientAta: boolean;
-}
-
-export type WithdrawErrorCode =
-    | "USER_NO_WALLET"
+type WithdrawErrorCode =
+    | WithdrawalFailure
     | "INVALID_DESTINATION"
-    | "INSUFFICIENT_BALANCE"
     | "AMOUNT_TOO_SMALL"
     | "AMOUNT_INVALID"
     | "SELF_TRANSFER"
-    | "NO_USDC_ACCOUNT"
-    | "RPC_FAILED";
+    | "REQUEST_CONFLICT";
 
 export class WithdrawError extends Error {
     public readonly code: WithdrawErrorCode;
@@ -53,10 +61,47 @@ const USDC_DECIMALS = 6;
 const USDC_MULTIPLIER = 10n ** BigInt(USDC_DECIMALS);
 const MIN_WITHDRAW_USDC = 1;
 
+const MEMO_PROGRAM = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+interface PreparedWithdrawal {
+    transaction: Base64EncodedWireTransaction;
+    signature: string;
+    genesis_hash: string;
+    blockhash_slot: bigint;
+    last_valid_block_height: bigint;
+}
+
+export function withdrawal_dto(row: Withdrawal): WithdrawalDTO {
+    return {
+        id: row.id,
+        destination: row.destination,
+        amount: format_amount(row.amountRaw).uiAmountString,
+        status: row.status,
+        failureCode: row.failureCode,
+        txSignature: row.txSignature,
+        genesisHash: row.genesisHash,
+        createdAt: row.createdAt.toISOString(),
+    };
+}
+
 export default class SolanaWithdrawService {
-    public async withdraw_usdc(input: WithdrawInput): Promise<WithdrawResult> {
-        if (!Number.isFinite(input.uiAmount) || input.uiAmount <= 0) {
-            throw new WithdrawError("AMOUNT_INVALID", "withdraw amount must be a positive number");
+    public async find_withdrawal(
+        user_id: string,
+        request_id: string,
+    ): Promise<WithdrawalDTO | null> {
+        const row = await prisma.withdrawal.findUnique({
+            where: { userId_requestId: { userId: user_id, requestId: request_id } },
+        });
+        return row ? withdrawal_dto(row) : null;
+    }
+
+    public async withdraw_usdc(input: WithdrawInput): Promise<WithdrawalDTO> {
+        const raw_amount = Math.round(input.uiAmount * Number(USDC_MULTIPLIER));
+        if (!Number.isSafeInteger(raw_amount) || input.uiAmount <= 0) {
+            throw new WithdrawError(
+                "AMOUNT_INVALID",
+                "withdraw amount must be a valid USDC amount",
+            );
         }
         if (input.uiAmount < MIN_WITHDRAW_USDC) {
             throw new WithdrawError(
@@ -68,111 +113,180 @@ export default class SolanaWithdrawService {
         let destination_pk: PublicKey;
         try {
             destination_pk = new PublicKey(input.destination);
+            if (!PublicKey.isOnCurve(destination_pk.toBytes())) {
+                throw new Error("off-curve wallet address");
+            }
         } catch {
             throw new WithdrawError(
                 "INVALID_DESTINATION",
-                "destination is not a valid Solana address",
+                "destination is not a valid wallet address",
             );
         }
 
-        const user_keypair = await this.load_custodial_keypair(input.userId);
-        const fee_payer = this.load_fee_payer_keypair();
+        const request = { userId: input.userId, requestId: input.requestId };
+        const where = { userId_requestId: request };
+        const destination = destination_pk.toBase58();
+        const amountRaw = BigInt(raw_amount);
+        const replay = (row: Withdrawal): WithdrawalDTO => {
+            if (row.destination !== destination || row.amountRaw !== amountRaw) {
+                throw new WithdrawError(
+                    "REQUEST_CONFLICT",
+                    "request ID already used for a different withdrawal",
+                );
+            }
+            return withdrawal_dto(row);
+        };
 
-        if (user_keypair.publicKey.equals(destination_pk)) {
+        const existing = await prisma.withdrawal.findUnique({ where });
+        if (existing) return replay(existing);
+
+        const createdAt = new Date();
+        const connection = new Connection(ENV.SERVER_SOLANA_RPC_URL, "confirmed");
+        let prepared: PreparedWithdrawal | undefined;
+        let failure: WithdrawalFailure | undefined;
+        try {
+            prepared = await this.prepare(connection, input.userId, destination_pk, amountRaw);
+        } catch (err) {
+            if (err instanceof WithdrawError) {
+                if (err.code === "SELF_TRANSFER") throw err;
+                if (
+                    err.code === "NO_USDC_ACCOUNT" ||
+                    err.code === "INSUFFICIENT_BALANCE" ||
+                    err.code === "USER_NO_WALLET"
+                ) {
+                    failure = err.code;
+                }
+            }
+            if (!failure) {
+                console.error("[withdraw] preparation failed", err);
+                failure = "PREPARATION_FAILED";
+            }
+        }
+
+        let row: Withdrawal;
+        try {
+            row = await prisma.withdrawal.create({
+                data: {
+                    ...request,
+                    destination,
+                    amountRaw,
+                    createdAt,
+                    status: prepared ? "PROCESSING" : "FAILED",
+                    failureCode: failure,
+                    txSignature: prepared?.signature,
+                    genesisHash: prepared?.genesis_hash,
+                    blockhashSlot: prepared?.blockhash_slot,
+                    lastValidBlockHeight: prepared?.last_valid_block_height,
+                },
+            });
+        } catch (err) {
+            if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+                const winner = await prisma.withdrawal.findUnique({ where });
+                if (winner) return replay(winner);
+            }
+            throw err;
+        }
+
+        if (prepared) {
+            try {
+                await get_rpc()
+                    .sendTransaction(prepared.transaction, {
+                        encoding: "base64",
+                        skipPreflight: false,
+                        preflightCommitment: "confirmed",
+                    })
+                    .send();
+            } catch (err) {
+                if (
+                    isSolanaError(
+                        err,
+                        SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+                    ) &&
+                    !isSolanaError(err.cause, SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED)
+                ) {
+                    await prisma.withdrawal.updateMany({
+                        where: { id: row.id, status: "PROCESSING" },
+                        data: { status: "FAILED", failureCode: "TRANSACTION_FAILED" },
+                    });
+                    return withdrawal_dto(await prisma.withdrawal.findUniqueOrThrow({ where }));
+                }
+                // Other RPC errors leave open the possibility that the transaction landed.
+                console.error("[withdraw] submission outcome unknown", row.id, err);
+            }
+        }
+
+        return withdrawal_dto(row);
+    }
+
+    private async prepare(
+        connection: Connection,
+        user_id: string,
+        destination: PublicKey,
+        amount_raw: bigint,
+    ): Promise<PreparedWithdrawal> {
+        const user_keypair = await this.load_custodial_keypair(user_id);
+        if (user_keypair.publicKey.equals(destination)) {
             throw new WithdrawError(
                 "SELF_TRANSFER",
                 "destination matches your own custodial address",
             );
         }
+        const fee_payer = this.load_fee_payer_keypair();
 
-        const usdc_mint = new PublicKey(ENV.SERVER_USDC_MINT);
-        const source_ata = getAssociatedTokenAddressSync(usdc_mint, user_keypair.publicKey);
-        const dest_ata = getAssociatedTokenAddressSync(usdc_mint, destination_pk);
-        const connection = new Connection(ENV.SERVER_SOLANA_RPC_URL, "confirmed");
+        const mint = new PublicKey(ENV.SERVER_USDC_MINT);
+        const source_ata = getAssociatedTokenAddressSync(mint, user_keypair.publicKey);
+        const dest_ata = getAssociatedTokenAddressSync(mint, destination);
 
-        // Pull the on-chain USDC balance for the gating check. Doing the
-        // gate here gives the client a clean error before we burn a tx;
-        // the SPL transfer would also fail on-chain if balance shifts
-        // between this read and submission, in which case we surface
-        // RPC_FAILED below.
         let source_balance: bigint;
         try {
             const source_account = await getAccount(connection, source_ata);
             source_balance = source_account.amount;
-        } catch (e) {
+        } catch (err) {
             if (
-                e instanceof TokenAccountNotFoundError ||
-                e instanceof TokenInvalidAccountOwnerError
+                err instanceof TokenAccountNotFoundError ||
+                err instanceof TokenInvalidAccountOwnerError
             ) {
                 throw new WithdrawError("NO_USDC_ACCOUNT", "you have no USDC balance to withdraw");
             }
-            throw new WithdrawError("RPC_FAILED", "couldn't read your USDC balance from chain");
+            throw err;
         }
-
-        const transfer_raw = BigInt(Math.round(input.uiAmount * Number(USDC_MULTIPLIER)));
-        if (transfer_raw > source_balance) {
+        if (amount_raw > source_balance) {
             throw new WithdrawError("INSUFFICIENT_BALANCE", "amount exceeds your USDC balance");
         }
 
-        // Destination's USDC ATA may not exist yet (most common case for
-        // first-time recipients on a fresh address). We prepend the ATA
-        // creation instruction with the admin keypair as payer — the rent
-        // (~0.002 SOL) is absorbed by the platform, not the user.
-        const dest_info = await connection.getAccountInfo(dest_ata);
-        const needs_create = dest_info === null;
-
-        const tx = new Transaction();
-        if (needs_create) {
-            tx.add(
-                createAssociatedTokenAccountInstruction(
-                    fee_payer.publicKey,
-                    dest_ata,
-                    destination_pk,
-                    usdc_mint,
-                ),
-            );
-        }
+        const genesis_hash = await connection.getGenesisHash();
+        const { context, value } = await connection.getLatestBlockhashAndContext("confirmed");
+        const tx = new Transaction({
+            feePayer: fee_payer.publicKey,
+            blockhash: value.blockhash,
+            lastValidBlockHeight: value.lastValidBlockHeight,
+        });
+        // Idempotent creation also handles another transfer creating this account first.
         tx.add(
-            createTransferInstruction(source_ata, dest_ata, user_keypair.publicKey, transfer_raw),
+            createAssociatedTokenAccountIdempotentInstruction(
+                fee_payer.publicKey,
+                dest_ata,
+                destination,
+                mint,
+            ),
+            createTransferInstruction(source_ata, dest_ata, user_keypair.publicKey, amount_raw),
+            new TransactionInstruction({
+                programId: MEMO_PROGRAM,
+                keys: [],
+                data: Buffer.from(crypto.randomUUID()),
+            }),
         );
-
-        const blockhash = await connection.getLatestBlockhash("confirmed");
-        tx.recentBlockhash = blockhash.blockhash;
-        tx.feePayer = fee_payer.publicKey;
         tx.sign(fee_payer, user_keypair);
-
-        let signature: string;
-        try {
-            signature = await connection.sendRawTransaction(tx.serialize(), {
-                skipPreflight: false,
-                preflightCommitment: "confirmed",
-            });
-            const confirm = await connection.confirmTransaction(
-                {
-                    signature,
-                    blockhash: blockhash.blockhash,
-                    lastValidBlockHeight: blockhash.lastValidBlockHeight,
-                },
-                "confirmed",
-            );
-            if (confirm.value.err) {
-                console.error("[withdraw] confirmation error", confirm.value.err);
-                throw new WithdrawError("RPC_FAILED", "withdrawal couldn't be confirmed on chain");
-            }
-        } catch (e) {
-            if (e instanceof WithdrawError) throw e;
-            console.error("[withdraw] rpc error", e);
-            throw new WithdrawError(
-                "RPC_FAILED",
-                e instanceof Error ? e.message : "withdrawal failed",
-            );
-        }
+        if (!tx.signature) throw new Error("withdrawal transaction is missing its signature");
 
         return {
-            txSignature: signature,
-            destination: input.destination,
-            uiAmount: input.uiAmount,
-            createdRecipientAta: needs_create,
+            transaction: getBase64EncodedWireTransaction(
+                getTransactionDecoder().decode(tx.serialize()),
+            ),
+            signature: bs58.encode(tx.signature),
+            genesis_hash,
+            blockhash_slot: BigInt(context.slot),
+            last_valid_block_height: BigInt(value.lastValidBlockHeight),
         };
     }
 

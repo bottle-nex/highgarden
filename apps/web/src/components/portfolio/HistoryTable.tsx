@@ -1,28 +1,47 @@
 'use client';
 import { JSX, ReactNode, useMemo } from 'react';
 import { LuExternalLink } from 'react-icons/lu';
-import type { FillDTO } from '@solmarket/types';
+import type { FillDTO, WithdrawalDTO, WithdrawalStatus } from '@solmarket/types';
 import { Outcome, Side } from '@solmarket/types';
+import { Button } from '@/components/ui/button';
+import { solana_explorer_transaction } from '@/lib/solana/network';
 import { cn } from '@/lib/utils';
 import { selectAllFills, selectFillsLoading, useFillsStore } from '@/store/portfolio/useFillsStore';
+import { useWithdrawalsStore } from '@/store/portfolio/useWithdrawalsStore';
+import { useUserSessionStore } from '@/store/user/useUserSessionStore';
+import {
+    format_withdrawal_amount,
+    portfolio_history,
+    shorten_withdrawal_address,
+    withdrawal_failure_message,
+} from '@/utils/withdrawals';
 import EmptyTabState from './EmptyTabState';
 import { localize_market_title } from '@/utils/localize-et';
 
-const COLUMN_HEADERS = ['Market', 'Action', 'Price', 'Shares', 'Total', 'When'];
+const COLUMN_HEADERS = ['Market / destination', 'Action', 'Price', 'Shares', 'Total', 'When'];
+
+const ROW_CLASSES =
+    'flex flex-col gap-y-3 md:grid md:grid-cols-[3fr_1fr_1fr_1fr_1fr_1fr_56px] md:gap-x-4 md:items-center px-2 py-4 md:py-3 border-t border-white/[0.06] hover:bg-white/[0.015] transition-colors';
+
+const STATUS_LABELS: Record<WithdrawalStatus, string> = {
+    PROCESSING: 'Processing',
+    COMPLETED: 'Completed',
+    FAILED: 'Failed',
+};
 
 const SOLSCAN_BASE = 'https://solscan.io/tx/';
 
 export default function HistoryTable({ search }: { search: string }): JSX.Element {
     const fills = useFillsStore(selectAllFills);
-    const loading = useFillsStore(selectFillsLoading);
+    const fills_loading = useFillsStore(selectFillsLoading);
+    const fills_error = useFillsStore((s) => s.error);
+    const { rows, loading, loaded, error, refresh } = useWithdrawalsStore();
+    const signed_in = useUserSessionStore((s) => Boolean(s.session?.user?.token));
+    const visible = useMemo(() => portfolio_history(fills, rows, search), [fills, rows, search]);
 
-    const filtered = useMemo(() => {
-        if (!search.trim()) return fills;
-        const q = search.toLowerCase();
-        return fills.filter((f) => f.marketName.toLowerCase().includes(q));
-    }, [fills, search]);
-
-    if (loading && fills.length === 0) {
+    const waiting = (signed_in && !loaded && !error) || fills_loading;
+    const has_error = error || fills_error;
+    if (waiting && visible.length === 0 && !has_error) {
         return (
             <div className="mt-6 py-16 text-center text-white/40 text-sm border border-white/8 bg-dark-base rounded-lg">
                 Loading history…
@@ -30,28 +49,124 @@ export default function HistoryTable({ search }: { search: string }): JSX.Elemen
         );
     }
 
-    if (filtered.length === 0) {
+    if (!visible.length && !has_error && !waiting) {
         return <EmptyTabState label="History" />;
     }
 
     return (
         <div className="mt-5">
-            <div className="hidden md:grid grid-cols-[3fr_1fr_1fr_1fr_1fr_1fr_56px] gap-x-4 px-2 pb-3 text-[10px] font-medium text-white/40 uppercase tracking-[0.14em] border-b border-white/8">
-                {COLUMN_HEADERS.map((header, idx) => (
-                    <div
-                        key={header}
-                        className={
-                            idx === 0 ? 'flex items-center' : 'flex items-center justify-end'
-                        }
+            {error && (
+                <div
+                    className="mb-3 flex items-center justify-between gap-3 px-2 text-sm text-white/60"
+                    role="status"
+                >
+                    <p>Couldn’t load withdrawals.</p>
+                    <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={loading || !signed_in}
+                        onClick={() => void refresh()}
                     >
-                        {header}
+                        Retry
+                    </Button>
+                </div>
+            )}
+            {fills_error && (
+                <p className="mb-3 px-2 text-sm text-white/60" role="status">
+                    Couldn’t load trades.
+                </p>
+            )}
+            {visible.length > 0 && (
+                <>
+                    <div className="hidden md:grid grid-cols-[3fr_1fr_1fr_1fr_1fr_1fr_56px] gap-x-4 px-2 pb-3 text-[10px] font-medium text-white/40 uppercase tracking-[0.14em] border-b border-white/8">
+                        {COLUMN_HEADERS.map((header, idx) => (
+                            <div
+                                key={header}
+                                className={
+                                    idx === 0
+                                        ? 'flex items-center'
+                                        : 'flex items-center justify-end'
+                                }
+                            >
+                                {header}
+                            </div>
+                        ))}
+                        <div />
                     </div>
-                ))}
-                <div />
+                    {visible.map(({ kind, entry }) =>
+                        kind === 'fill' ? (
+                            <HistoryRow key={`fill:${entry.id}`} fill={entry} />
+                        ) : (
+                            <WithdrawalRow key={`withdrawal:${entry.id}`} row={entry} />
+                        ),
+                    )}
+                </>
+            )}
+        </div>
+    );
+}
+
+function WithdrawalRow({ row }: { row: WithdrawalDTO }): JSX.Element {
+    const amount = format_withdrawal_amount(row.amount);
+    const failed = row.status === 'FAILED';
+    const status = STATUS_LABELS[row.status];
+    const when = (
+        <time dateTime={row.createdAt} title={new Date(row.createdAt).toLocaleString()}>
+            {format_when(row.createdAt)}
+        </time>
+    );
+    const explorer =
+        row.status === 'COMPLETED' && row.txSignature && row.genesisHash
+            ? solana_explorer_transaction(row.txSignature, row.genesisHash)
+            : null;
+
+    return (
+        <div className={ROW_CLASSES}>
+            <div className="min-w-0">
+                <p className="text-sm text-white font-medium md:font-normal">Withdrawal</p>
+                <p className="text-xs text-white/60 truncate font-mono" title={row.destination}>
+                    {shorten_withdrawal_address(row.destination)}
+                </p>
+                {failed && (
+                    <p className="mt-1 text-xs text-white/60">
+                        {withdrawal_failure_message(row.failureCode)}
+                    </p>
+                )}
             </div>
-            {filtered.map((fill) => (
-                <HistoryRow key={fill.id} fill={fill} />
-            ))}
+            <div className="grid grid-cols-2 gap-y-3 gap-x-4 md:contents">
+                <HistoryStat label="Status">
+                    <span className={failed ? 'text-destructive' : undefined}>{status}</span>
+                </HistoryStat>
+                <p
+                    className={cn(
+                        'hidden md:block text-right text-sm',
+                        failed ? 'text-destructive' : 'text-white/75',
+                    )}
+                >
+                    {status}
+                </p>
+                <div className="hidden md:block" />
+                <div className="hidden md:block" />
+                <HistoryStat label="Amount">{amount}</HistoryStat>
+                <p className="hidden md:block text-right text-sm text-white tabular-nums">
+                    {amount}
+                </p>
+                <HistoryStat label="When">{when}</HistoryStat>
+                <p className="hidden md:block text-right text-sm text-white/50">{when}</p>
+                {explorer && (
+                    <a
+                        href={explorer}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="View withdrawal on Solana Explorer"
+                        aria-label="View withdrawal on Solana Explorer"
+                        className="self-end justify-self-end text-white/50 hover:text-white transition-colors"
+                    >
+                        <LuExternalLink size={14} />
+                    </a>
+                )}
+            </div>
         </div>
     );
 }
@@ -71,7 +186,7 @@ function HistoryRow({ fill }: { fill: FillDTO }): JSX.Element {
     const total_usd = (fill.priceCents * fill.size) / 100;
 
     return (
-        <div className="flex flex-col gap-y-3 md:grid md:grid-cols-[3fr_1fr_1fr_1fr_1fr_1fr_56px] md:gap-x-4 md:items-center px-2 py-4 md:py-3 border-t border-white/[0.06] hover:bg-white/[0.015] transition-colors">
+        <div className={ROW_CLASSES}>
             <div className="flex items-start justify-between gap-x-3 md:block min-w-0">
                 <p className="text-sm text-white truncate font-medium md:font-normal flex-1">
                     {localize_market_title(fill.marketName)}
