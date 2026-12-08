@@ -23,7 +23,7 @@ function get_rpc(): Rpc<SolanaRpcApi> {
     return rpc_singleton;
 }
 
-function format_amount(raw: bigint): UsdcBalance {
+export function format_amount(raw: bigint): UsdcBalance {
     const whole = raw / USDC_DIVISOR;
     const frac = raw % USDC_DIVISOR;
     const frac_str = frac.toString().padStart(USDC_DECIMALS, "0");

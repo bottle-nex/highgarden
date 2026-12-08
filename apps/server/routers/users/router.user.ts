@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { z } from "zod";
 import { prisma } from "@solmarket/database";
 import { requireAuth } from "../../middleware/middleware.auth";
 import { rate_limiters as rl } from "../../middleware/middleware.rate-limit";
@@ -90,6 +91,16 @@ user_router.get("/me/positions", rl.read, requireAuth, async (req, res) => {
     }
 });
 
+user_router.get("/me/withdrawals", rl.read, requireAuth, async (req, res) => {
+    try {
+        const withdrawals = await portfolio.list_withdrawals(req.user!.id);
+        return ResponseWriter.success(res, withdrawals, "OK");
+    } catch (err) {
+        console.error("[users/me/withdrawals]", err);
+        return ResponseWriter.system_error(res);
+    }
+});
+
 user_router.get("/me/fills", rl.read, requireAuth, async (req, res) => {
     try {
         const fills = await portfolio.list_fills(req.user!.id);
@@ -151,29 +162,35 @@ user_router.get("/me/deposits", rl.read, requireAuth, async (req, res) => {
  * the recipient's USDC ATA — the user only sees USDC debit from their
  * custodial balance.
  */
+const withdraw_request_id = z.uuid();
+
 user_router.post("/me/withdraw", rl.withdraw, requireAuth, async (req, res) => {
-    const body = req.body as { destination?: unknown; uiAmount?: unknown };
-    const destination = typeof body.destination === "string" ? body.destination.trim() : "";
-    const ui_amount = typeof body.uiAmount === "number" ? body.uiAmount : NaN;
+    const body = req.body as
+        | { destination?: unknown; uiAmount?: unknown; requestId?: unknown }
+        | undefined;
+    const destination = typeof body?.destination === "string" ? body.destination.trim() : "";
+    const ui_amount = typeof body?.uiAmount === "number" ? body.uiAmount : NaN;
+    const request_id = withdraw_request_id.safeParse(body?.requestId);
 
     if (!destination) return ResponseWriter.invalid_data(res, "destination address required");
     if (!Number.isFinite(ui_amount))
         return ResponseWriter.invalid_data(res, "uiAmount must be a number");
+    if (!request_id.success) return ResponseWriter.invalid_data(res, "valid requestId required");
 
     try {
         const result = await withdraw_service.withdraw_usdc({
             userId: req.user!.id,
+            requestId: request_id.data,
             destination,
             uiAmount: ui_amount,
         });
-        return ResponseWriter.success(res, result, "Withdrawn");
+        return ResponseWriter.success(res, result, "OK");
     } catch (err) {
         if (err instanceof WithdrawError) {
             return ResponseWriter.error(res, err.code, err.message, undefined, 409);
         }
         console.error("[users/me/withdraw]", err);
-        const msg = err instanceof Error ? err.message : "withdraw failed";
-        return ResponseWriter.error(res, "WITHDRAW_FAILED", msg, undefined, 500);
+        return ResponseWriter.system_error(res);
     }
 });
 

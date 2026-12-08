@@ -3,11 +3,13 @@ import {
     type FillDTO,
     type PositionDTO,
     type PositionStatus,
+    type WithdrawalDTO,
     Outcome,
     MarketStatus,
 } from "@solmarket/types";
 import { services } from "../index";
 import SpreadService from "./service.spread";
+import { withdrawal_dto } from "./service.solana-withdraw";
 
 const FILL_HISTORY_LIMIT = 100;
 
@@ -106,6 +108,14 @@ export default class PortfolioService {
             select: { marketId: true, outcome: true },
         });
         return new Set(rows.map((r) => `${r.marketId}:${r.outcome}`));
+    }
+
+    public async list_withdrawals(user_id: string): Promise<WithdrawalDTO[]> {
+        const withdrawals = await prisma.withdrawal.findMany({
+            where: { userId: user_id },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        });
+        return withdrawals.map(withdrawal_dto);
     }
 
     public async list_fills(user_id: string): Promise<FillDTO[]> {

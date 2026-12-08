@@ -1,0 +1,36 @@
+enum WithdrawalStatus {
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum WithdrawalFailure {
+  USER_NO_WALLET
+  NO_USDC_ACCOUNT
+  INSUFFICIENT_BALANCE
+  PREPARATION_FAILED
+  TRANSACTION_FAILED
+  EXPIRED
+}
+
+/// A custodial USDC transfer and its finalized Solana outcome.
+model Withdrawal {
+  id                   String             @id @default(cuid())
+  userId               String
+  user                 User               @relation(fields: [userId], references: [id])
+  requestId            String
+  destination          String
+  amountRaw            BigInt
+  status               WithdrawalStatus
+  failureCode          WithdrawalFailure?
+  txSignature          String?            @unique
+  genesisHash          String?
+  blockhashSlot        BigInt?
+  lastValidBlockHeight BigInt?
+  createdAt            DateTime           @default(now())
+  checkedAt            DateTime           @default(now())
+
+  @@unique([userId, requestId])
+  @@index([userId, createdAt, id])
+  @@index([status, genesisHash, checkedAt, id])
+}
