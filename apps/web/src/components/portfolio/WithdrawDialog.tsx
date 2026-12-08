@@ -13,17 +13,12 @@ import { useWalletBalance } from '@/hooks/useWalletBalance';
 import { useWithdrawToWallet } from '@/hooks/useWithdrawToWallet';
 import { cn } from '@/lib/utils';
 
-const SOLSCAN_BASE = 'https://solscan.io/tx/';
+import { shorten, withdrawal_explorer_url } from './withdrawal-display';
 
 const usd_fmt = new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: 'USD',
 });
-
-function shorten(addr: string): string {
-    if (addr.length <= 16) return addr;
-    return `${addr.slice(0, 8)}…${addr.slice(-8)}`;
-}
 
 function parse_amount(raw: string): number | null {
     const trimmed = raw.trim();
@@ -49,7 +44,7 @@ interface WithdrawDialogProps {
 
 export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.Element {
     const wallet = useWalletBalance({ enabled: true });
-    const { phase, error, last_signature, withdraw, reset } = useWithdrawToWallet();
+    const { phase, error, withdrawal, withdraw, reset } = useWithdrawToWallet();
 
     const measure_ref = useRef<HTMLDivElement>(null);
     const [content_height, set_content_height] = useState<number | 'auto'>('auto');
@@ -68,11 +63,6 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
 
     const [destination, set_destination] = useState('');
     const [amount_input, set_amount_input] = useState('');
-    // Captured at submit time so the success toast can echo the exact amount
-    // the user just sent, even after the input is cleared on "Withdraw again".
-    const [last_amount_sent, set_last_amount_sent] = useState<number | null>(null);
-    const [last_destination_sent, set_last_destination_sent] = useState<string | null>(null);
-
     const network_label = wallet.data?.network ?? 'Solana';
     const balance = wallet.data?.usdcBalance.uiAmount ?? 0;
     const balance_text = usd_fmt.format(balance);
@@ -87,6 +77,13 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
     const insufficient = parsed_amount !== null && parsed_amount > balance;
 
     const in_flight = phase === 'submitting';
+    const check_history = phase === 'processing' || phase === 'unknown';
+    const success_signature = phase === 'success' ? withdrawal?.txSignature : null;
+    const success_amount = withdrawal?.amount;
+    const success_destination = withdrawal?.destination;
+    const success_url = success_signature
+        ? withdrawal_explorer_url(success_signature, withdrawal?.network ?? null)
+        : null;
     const can_submit =
         is_valid_solana_address(trimmed_dest) &&
         !is_self_send &&
@@ -95,21 +92,14 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
         !insufficient &&
         !in_flight;
 
-    const wallet_refetch = wallet.refetch;
-
     useEffect(() => {
-        if (phase === 'success' && last_signature) {
-            const amount_text =
-                last_amount_sent !== null ? usd_fmt.format(last_amount_sent) : 'USDC';
-            const dest_text = last_destination_sent ? shorten(last_destination_sent) : '';
+        if (success_signature && success_amount && success_destination) {
+            const amount_text = usd_fmt.format(Number(success_amount));
             toast.success(`Sent ${amount_text}`, {
-                description: dest_text
-                    ? `To ${dest_text} · Tx ${shorten(last_signature)}`
-                    : `Tx ${shorten(last_signature)}`,
+                description: `To ${shorten(success_destination)} · Tx ${shorten(success_signature)}`,
             });
-            void wallet_refetch();
         }
-    }, [phase, last_signature, last_amount_sent, last_destination_sent, wallet_refetch]);
+    }, [success_signature, success_amount, success_destination]);
 
     useEffect(() => {
         if (phase === 'error' && error) {
@@ -123,6 +113,9 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
                 return 'Sending…';
             case 'success':
                 return 'Withdraw again';
+            case 'processing':
+            case 'unknown':
+                return 'Close';
             default:
                 return parsed_amount && !insufficient
                     ? `Withdraw ${usd_fmt.format(parsed_amount)}`
@@ -140,15 +133,17 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
     };
 
     const handle_submit = () => {
+        if (check_history) {
+            onClose();
+            return;
+        }
         if (phase === 'success') {
             reset();
             set_destination('');
             set_amount_input('');
             return;
         }
-        if (parsed_amount !== null && is_valid_solana_address(trimmed_dest)) {
-            set_last_amount_sent(parsed_amount);
-            set_last_destination_sent(trimmed_dest);
+        if (can_submit && parsed_amount !== null) {
             void withdraw({ destination: trimmed_dest, ui_amount: parsed_amount });
         }
     };
@@ -202,14 +197,22 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
                                 />
 
                                 <StatusLine
-                                    insufficient={insufficient}
-                                    error={error}
-                                    success_signature={phase === 'success' ? last_signature : null}
+                                    insufficient={phase === 'idle' && insufficient}
+                                    error={phase === 'error' ? error : null}
+                                    info={
+                                        phase === 'processing'
+                                            ? 'Withdrawal is processing. Track it in Portfolio History.'
+                                            : phase === 'unknown'
+                                              ? error
+                                              : null
+                                    }
+                                    success_signature={success_signature ?? null}
+                                    success_url={success_url}
                                 />
 
                                 <Button
                                     type="button"
-                                    disabled={!can_submit && phase !== 'success'}
+                                    disabled={!can_submit && phase !== 'success' && !check_history}
                                     onClick={handle_submit}
                                     className="w-full h-12 rounded-full text-[15px] font-semibold tracking-wide text-white hover:text-white border border-white/6 shadow-[0_2px_10px_-2px_rgba(0,0,0,0.55),inset_0_1px_0_0_rgba(255,255,255,0.05)] disabled:cursor-not-allowed transition-all duration-200 bg-[#0394fc] hover:bg-[#21a3ff]"
                                 >
@@ -381,23 +384,36 @@ function PresetChips({
 interface StatusLineProps {
     insufficient: boolean;
     error: string | null;
+    info: string | null;
     success_signature: string | null;
+    success_url: string | null;
 }
 
-function StatusLine({ insufficient, error, success_signature }: StatusLineProps) {
-    if (!insufficient && !error && !success_signature) return null;
+function StatusLine({
+    insufficient,
+    error,
+    info,
+    success_signature,
+    success_url,
+}: StatusLineProps) {
+    if (!insufficient && !error && !info && !success_signature) return null;
     return (
         <div className="px-1 text-xs">
             {insufficient && (
                 <p className="text-destructive">Amount exceeds your available balance</p>
             )}
             {error && <p className="text-destructive">{error}</p>}
-            {success_signature && (
+            {info && (
+                <p className="text-white/70" role="status">
+                    {info}
+                </p>
+            )}
+            {success_signature && success_url && (
                 <p className="flex items-center gap-1.5 text-emerald-400">
                     <PiCheckCircle className="size-3.5" />
                     Sent ·{' '}
                     <a
-                        href={`${SOLSCAN_BASE}${success_signature}`}
+                        href={success_url}
                         target="_blank"
                         rel="noreferrer"
                         className="font-mono underline decoration-dotted underline-offset-2 hover:text-emerald-300"

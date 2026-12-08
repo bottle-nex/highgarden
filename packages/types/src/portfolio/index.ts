@@ -31,3 +31,16 @@ export interface FillDTO {
   txSig: string;
   createdAt: string;
 }
+
+export type WithdrawalStatus = "PROCESSING" | "COMPLETED" | "FAILED";
+
+export interface WithdrawalDTO {
+  id: string;
+  destination: string;
+  /** Exact decimal amount in USDC. */
+  amount: string;
+  status: WithdrawalStatus;
+  txSignature: string | null;
+  network: "mainnet-beta" | "devnet" | "testnet" | "custom" | null;
+  createdAt: string;
+}

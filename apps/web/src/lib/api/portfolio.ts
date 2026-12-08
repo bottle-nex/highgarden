@@ -1,4 +1,4 @@
-import type { FillDTO, PositionDTO } from '@solmarket/types';
+import type { FillDTO, PositionDTO, WithdrawalDTO } from '@solmarket/types';
 import { apiClient } from '../client.axios';
 
 class PortfolioApi {
@@ -10,6 +10,13 @@ class PortfolioApi {
     public async fetch_fills(): Promise<FillDTO[]> {
         const { data } = await apiClient.get('/users/me/fills');
         return (data?.data as FillDTO[]) ?? [];
+    }
+
+    public async fetch_withdrawals(signal: AbortSignal): Promise<WithdrawalDTO[]> {
+        const { data } = await apiClient.get<{ data: WithdrawalDTO[] }>('/users/me/withdrawals', {
+            signal,
+        });
+        return data.data;
     }
 }
 

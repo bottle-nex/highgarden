@@ -1,11 +1,6 @@
+import { isAxiosError } from 'axios';
+import type { WithdrawalDTO } from '@solmarket/types';
 import { apiClient } from '../client.axios';
-
-export interface WithdrawResult {
-    txSignature: string;
-    destination: string;
-    uiAmount: number;
-    createdRecipientAta: boolean;
-}
 
 export type WithdrawErrorReason =
     | 'USER_NO_WALLET'
@@ -17,8 +12,7 @@ export type WithdrawErrorReason =
     | 'NO_USDC_ACCOUNT'
     | 'NOT_AUTHORIZED'
     | 'RPC_FAILED'
-    | 'WITHDRAW_FAILED'
-    | 'NETWORK'
+    | 'UNCONFIRMED'
     | 'UNKNOWN';
 
 export class WithdrawError extends Error {
@@ -37,22 +31,33 @@ class WithdrawApi {
     public async withdraw_usdc(input: {
         destination: string;
         ui_amount: number;
-    }): Promise<WithdrawResult> {
+    }): Promise<WithdrawalDTO> {
         try {
-            const { data } = await apiClient.post('/users/me/withdraw', {
+            const { data } = await apiClient.post<{ data: WithdrawalDTO }>('/users/me/withdraw', {
                 destination: input.destination,
                 uiAmount: input.ui_amount,
             });
-            return data?.data as WithdrawResult;
+            if (!data?.data) throw new Error('Withdrawal response was missing');
+            return data.data;
         } catch (err: unknown) {
-            throw this.translate_error(err);
+            const response = isAxiosError<{ message?: string; error?: { code?: string } }>(err)
+                ? err.response
+                : undefined;
+            const raw = response?.data?.message ?? (err instanceof Error ? err.message : '');
+            if (!response || response.status === 408 || response.status >= 500) {
+                throw new WithdrawError(
+                    'UNCONFIRMED',
+                    raw,
+                    'We couldn’t confirm the outcome. Check Portfolio History before withdrawing again.',
+                );
+            }
+            throw this.classify(
+                response.status === 401
+                    ? 'NOT_AUTHORIZED'
+                    : (response.data?.error?.code ?? 'UNKNOWN'),
+                raw,
+            );
         }
-    }
-
-    private translate_error(err: unknown): WithdrawError {
-        const code = this.extract_code(err);
-        const raw = this.extract_message(err);
-        return this.classify(code, raw);
     }
 
     private classify(code: string, raw: string): WithdrawError {
@@ -97,45 +102,11 @@ class WithdrawApi {
                 return new WithdrawError(
                     'RPC_FAILED',
                     raw,
-                    'Withdrawal couldn’t be confirmed on chain. Please try again.',
-                );
-            case 'WITHDRAW_FAILED':
-                return new WithdrawError(
-                    'WITHDRAW_FAILED',
-                    raw,
-                    'Withdrawal failed. Please try again.',
-                );
-            case 'NETWORK':
-                return new WithdrawError(
-                    'NETWORK',
-                    raw,
-                    'Network issue. Check your connection and try again.',
+                    'The withdrawal could not be prepared. Funds stayed in your balance.',
                 );
             default:
                 return new WithdrawError('UNKNOWN', raw, 'Something went wrong. Please try again.');
         }
-    }
-
-    private extract_code(err: unknown): string {
-        if (this.is_axios_error(err)) {
-            return err.response?.data?.error?.code ?? 'UNKNOWN';
-        }
-        return 'NETWORK';
-    }
-
-    private extract_message(err: unknown): string {
-        if (this.is_axios_error(err)) {
-            return err.response?.data?.message ?? err.message ?? 'Unknown error';
-        }
-        if (err instanceof Error) return err.message;
-        return 'Unknown error';
-    }
-
-    private is_axios_error(err: unknown): err is {
-        response?: { data?: { message?: string; error?: { code?: string } } };
-        message?: string;
-    } {
-        return typeof err === 'object' && err !== null && 'response' in err;
     }
 }
 
