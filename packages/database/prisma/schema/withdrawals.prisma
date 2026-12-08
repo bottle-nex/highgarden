@@ -1,0 +1,23 @@
+enum UsdcWithdrawalStatus {
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model UsdcWithdrawal {
+  id                   String               @id @default(cuid())
+  userId               String
+  user                 User                 @relation(fields: [userId], references: [id])
+  destination          String
+  /// Amount in micro-USDC.
+  amountRaw            BigInt
+  status               UsdcWithdrawalStatus @default(PROCESSING)
+  txSignature          String?              @unique
+  genesisHash          String?
+  signingSlot          BigInt?
+  lastValidBlockHeight BigInt?
+  createdAt            DateTime             @default(now())
+
+  @@index([userId, createdAt, id])
+  @@index([status, id])
+}

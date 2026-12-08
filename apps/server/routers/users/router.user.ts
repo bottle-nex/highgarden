@@ -145,6 +145,16 @@ user_router.get("/me/deposits", rl.read, requireAuth, async (req, res) => {
     }
 });
 
+user_router.get("/me/withdrawals", rl.read, requireAuth, async (req, res) => {
+    try {
+        const withdrawals = await withdraw_service.list_withdrawals(req.user!.id);
+        return ResponseWriter.success(res, withdrawals, "OK");
+    } catch (err) {
+        console.error("[users/me/withdrawals]", err);
+        return ResponseWriter.system_error(res);
+    }
+});
+
 /**
  * Withdraw USDC from the user's custodial wallet to any Solana address.
  * Admin keypair pays the SOL tx fee and, if needed, the rent to create
@@ -166,7 +176,7 @@ user_router.post("/me/withdraw", rl.withdraw, requireAuth, async (req, res) => {
             destination,
             uiAmount: ui_amount,
         });
-        return ResponseWriter.success(res, result, "Withdrawn");
+        return ResponseWriter.success(res, result, "Withdrawal recorded");
     } catch (err) {
         if (err instanceof WithdrawError) {
             return ResponseWriter.error(res, err.code, err.message, undefined, 409);

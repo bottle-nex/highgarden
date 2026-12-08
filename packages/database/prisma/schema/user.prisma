@@ -12,6 +12,7 @@ model User {
   fills     Fill[]
   claims    Claim[]
   deposits  SolDeposit[]
+  withdrawals UsdcWithdrawal[]
   comments  Comment[]
   bookmarks Bookmark[]
 }
