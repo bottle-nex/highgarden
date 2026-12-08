@@ -6,7 +6,6 @@ import withdraw_api, { WithdrawError } from '@/lib/api/withdraw';
 import { useWithdrawalsStore } from '@/store/portfolio/useWithdrawalsStore';
 import { useUserSessionStore } from '@/store/user/useUserSessionStore';
 import { withdrawal_failure_message } from '@/utils/withdrawals';
-import { USDC_DECIMALS } from '@/lib/solana/network';
 import { useWithdrawalSync } from './useWithdrawalSync';
 
 type WithdrawPhase = 'idle' | 'submitting' | 'processing' | 'success' | 'error' | 'uncertain';
@@ -14,32 +13,15 @@ type WithdrawPhase = 'idle' | 'submitting' | 'processing' | 'success' | 'error' 
 interface Submission {
     accountId: string;
     phase: WithdrawPhase;
+    requestId: string;
     result?: WithdrawalDTO;
     error?: string;
-}
-
-function load_request_id(key: string): string | null {
-    try {
-        return sessionStorage.getItem(key);
-    } catch {
-        return null;
-    }
-}
-
-function store_request_id(key: string, id: string | null): void {
-    try {
-        if (id) sessionStorage.setItem(key, id);
-        else sessionStorage.removeItem(key);
-    } catch {
-        // The dialog also keeps the request ID in memory when storage is unavailable.
-    }
 }
 
 export function useWithdrawToWallet() {
     useWithdrawalSync();
     const account_id = useUserSessionStore((s) => s.session?.user?.id);
     const [submission, set_submission] = useState<Submission | null>(null);
-    const request_ids = useRef(new Map<string, string>());
     const submitting = useRef(false);
 
     const current = submission?.accountId === account_id ? submission : null;
@@ -60,13 +42,10 @@ export function useWithdrawToWallet() {
     const withdraw = useCallback(
         async ({ destination, ui_amount }: { destination: string; ui_amount: number }) => {
             if (!account_id || submitting.current) return;
-            const input_key = `withdrawal:${account_id}:${destination}:${Math.round(ui_amount * 10 ** USDC_DECIMALS)}`;
-            const retry_id = request_ids.current.get(input_key) ?? load_request_id(input_key);
+            const retry_id = current?.phase === 'uncertain' ? current.requestId : undefined;
             const request_id = retry_id ?? crypto.randomUUID();
-            request_ids.current.set(input_key, request_id);
-            store_request_id(input_key, request_id);
             submitting.current = true;
-            set_submission({ accountId: account_id, phase: 'submitting' });
+            set_submission({ accountId: account_id, phase: 'submitting', requestId: request_id });
 
             const store = useWithdrawalsStore.getState();
             try {
@@ -75,19 +54,19 @@ export function useWithdrawToWallet() {
                     ui_amount,
                     request_id,
                 });
-                request_ids.current.delete(input_key);
-                store_request_id(input_key, null);
                 store.record(account_id, result);
-                set_submission({ accountId: account_id, phase: 'processing', result });
+                set_submission({
+                    accountId: account_id,
+                    phase: 'processing',
+                    requestId: request_id,
+                    result,
+                });
             } catch (err) {
                 const known = err instanceof WithdrawError;
                 const uncertain = Boolean(retry_id) || !known || err.uncertain;
-                if (!uncertain) {
-                    request_ids.current.delete(input_key);
-                    store_request_id(input_key, null);
-                }
                 set_submission({
                     accountId: account_id,
+                    requestId: request_id,
                     phase: uncertain ? 'uncertain' : 'error',
                     error: known
                         ? err.user_message
@@ -100,7 +79,7 @@ export function useWithdrawToWallet() {
                 }
             }
         },
-        [account_id],
+        [account_id, current],
     );
 
     return { phase, error, result, withdraw, reset };
