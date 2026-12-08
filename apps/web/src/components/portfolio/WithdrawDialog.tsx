@@ -47,7 +47,7 @@ interface WithdrawDialogProps {
 
 export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.Element {
     const wallet = useWalletBalance({ enabled: true });
-    const { phase, error, result, withdraw, reset } = useWithdrawToWallet();
+    const { phase, error, result, withdraw, check, reset } = useWithdrawToWallet();
 
     const measure_ref = useRef<HTMLDivElement>(null);
     const [content_height, set_content_height] = useState<number | 'auto'>('auto');
@@ -79,13 +79,13 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
     const parsed_amount = parse_amount(amount_input);
     const insufficient = parsed_amount !== null && parsed_amount > balance;
 
-    const in_flight = phase === 'submitting' || phase === 'processing';
+    const in_flight = phase === 'submitting' || phase === 'processing' || phase === 'checking';
     const can_submit =
         is_valid_solana_address(trimmed_dest) &&
         !is_self_send &&
         parsed_amount !== null &&
         parsed_amount > 0 &&
-        (!insufficient || phase === 'uncertain') &&
+        !insufficient &&
         !in_flight;
 
     const explorer =
@@ -113,6 +113,8 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
                 return 'Sending…';
             case 'processing':
                 return 'Processing…';
+            case 'checking':
+                return 'Checking…';
             case 'uncertain':
                 return 'Check withdrawal';
             case 'success':
@@ -135,13 +137,17 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
     };
 
     const handle_submit = () => {
+        if (phase === 'uncertain') {
+            void check();
+            return;
+        }
         if (phase === 'success') {
             reset();
             set_destination('');
             set_amount_input('');
             return;
         }
-        if (parsed_amount !== null && is_valid_solana_address(trimmed_dest)) {
+        if (can_submit && parsed_amount !== null) {
             void withdraw({ destination: trimmed_dest, ui_amount: parsed_amount });
         }
     };
@@ -207,7 +213,9 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
 
                                 <Button
                                     type="button"
-                                    disabled={!can_submit && phase !== 'success'}
+                                    disabled={
+                                        !can_submit && phase !== 'success' && phase !== 'uncertain'
+                                    }
                                     onClick={handle_submit}
                                     className="w-full h-12 rounded-full text-[15px] font-semibold tracking-wide text-white hover:text-white border border-white/6 shadow-[0_2px_10px_-2px_rgba(0,0,0,0.55),inset_0_1px_0_0_rgba(255,255,255,0.05)] disabled:cursor-not-allowed transition-all duration-200 bg-[#0394fc] hover:bg-[#21a3ff]"
                                 >

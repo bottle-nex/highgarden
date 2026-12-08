@@ -8,7 +8,14 @@ import { useUserSessionStore } from '@/store/user/useUserSessionStore';
 import { withdrawal_failure_message } from '@/utils/withdrawals';
 import { useWithdrawalSync } from './useWithdrawalSync';
 
-type WithdrawPhase = 'idle' | 'submitting' | 'processing' | 'success' | 'error' | 'uncertain';
+type WithdrawPhase =
+    | 'idle'
+    | 'submitting'
+    | 'processing'
+    | 'checking'
+    | 'success'
+    | 'error'
+    | 'uncertain';
 
 interface Submission {
     accountId: string;
@@ -42,8 +49,7 @@ export function useWithdrawToWallet() {
     const withdraw = useCallback(
         async ({ destination, ui_amount }: { destination: string; ui_amount: number }) => {
             if (!account_id || submitting.current) return;
-            const retry_id = current?.phase === 'uncertain' ? current.requestId : undefined;
-            const request_id = retry_id ?? crypto.randomUUID();
+            const request_id = crypto.randomUUID();
             submitting.current = true;
             set_submission({ accountId: account_id, phase: 'submitting', requestId: request_id });
 
@@ -63,7 +69,7 @@ export function useWithdrawToWallet() {
                 });
             } catch (err) {
                 const known = err instanceof WithdrawError;
-                const uncertain = Boolean(retry_id) || !known || err.uncertain;
+                const uncertain = !known || err.uncertain;
                 set_submission({
                     accountId: account_id,
                     requestId: request_id,
@@ -79,8 +85,33 @@ export function useWithdrawToWallet() {
                 }
             }
         },
-        [account_id, current],
+        [account_id],
     );
 
-    return { phase, error, result, withdraw, reset };
+    const check = useCallback(async () => {
+        if (!current || current.phase !== 'uncertain' || submitting.current) return;
+        submitting.current = true;
+        set_submission({ ...current, phase: 'checking', error: undefined });
+        try {
+            const result = await withdraw_api.check_withdrawal(current.requestId);
+            if (result) {
+                useWithdrawalsStore.getState().record(current.accountId, result);
+                set_submission({ ...current, phase: 'processing', result, error: undefined });
+            } else {
+                set_submission({
+                    ...current,
+                    error: 'No withdrawal record yet. Check again or look in Portfolio History.',
+                });
+            }
+        } catch {
+            set_submission({
+                ...current,
+                error: 'Couldn’t check this withdrawal. Try checking again.',
+            });
+        } finally {
+            submitting.current = false;
+        }
+    }, [current]);
+
+    return { phase, error, result, withdraw, check, reset };
 }

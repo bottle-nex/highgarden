@@ -85,6 +85,16 @@ export function withdrawal_dto(row: Withdrawal): WithdrawalDTO {
 }
 
 export default class SolanaWithdrawService {
+    public async find_withdrawal(
+        user_id: string,
+        request_id: string,
+    ): Promise<WithdrawalDTO | null> {
+        const row = await prisma.withdrawal.findUnique({
+            where: { userId_requestId: { userId: user_id, requestId: request_id } },
+        });
+        return row ? withdrawal_dto(row) : null;
+    }
+
     public async withdraw_usdc(input: WithdrawInput): Promise<WithdrawalDTO> {
         const raw_amount = Math.round(input.uiAmount * Number(USDC_MULTIPLIER));
         if (!Number.isSafeInteger(raw_amount) || input.uiAmount <= 0) {

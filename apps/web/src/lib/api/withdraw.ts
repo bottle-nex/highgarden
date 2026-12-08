@@ -21,6 +21,13 @@ const form_errors: Record<string, string> = {
 };
 
 class WithdrawApi {
+    public async check_withdrawal(request_id: string): Promise<WithdrawalDTO | null> {
+        const { data } = await apiClient.get<{ data: WithdrawalDTO | null }>(
+            `/users/me/withdrawals/${encodeURIComponent(request_id)}`,
+        );
+        return data.data;
+    }
+
     public async withdraw_usdc(input: {
         destination: string;
         ui_amount: number;

@@ -14,6 +14,7 @@ import { ENV } from "../../config/config.env";
 const user_router: Router = Router();
 const portfolio = new PortfolioService();
 const withdraw_service = new SolanaWithdrawService();
+const withdraw_request_id = z.uuid();
 
 /**
  * Picks a display label for the configured RPC so the frontend wallet
@@ -101,6 +102,19 @@ user_router.get("/me/withdrawals", rl.read, requireAuth, async (req, res) => {
     }
 });
 
+user_router.get("/me/withdrawals/:requestId", rl.read, requireAuth, async (req, res) => {
+    const request_id = withdraw_request_id.safeParse(req.params.requestId);
+    if (!request_id.success) return ResponseWriter.invalid_data(res, "valid requestId required");
+
+    try {
+        const withdrawal = await withdraw_service.find_withdrawal(req.user!.id, request_id.data);
+        return ResponseWriter.success(res, withdrawal, "OK");
+    } catch (err) {
+        console.error("[users/me/withdrawals/:requestId]", err);
+        return ResponseWriter.system_error(res);
+    }
+});
+
 user_router.get("/me/fills", rl.read, requireAuth, async (req, res) => {
     try {
         const fills = await portfolio.list_fills(req.user!.id);
@@ -162,8 +176,6 @@ user_router.get("/me/deposits", rl.read, requireAuth, async (req, res) => {
  * the recipient's USDC ATA — the user only sees USDC debit from their
  * custodial balance.
  */
-const withdraw_request_id = z.uuid();
-
 user_router.post("/me/withdraw", rl.withdraw, requireAuth, async (req, res) => {
     const body = req.body as
         | { destination?: unknown; uiAmount?: unknown; requestId?: unknown }
