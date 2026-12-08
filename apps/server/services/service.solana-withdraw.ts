@@ -1,4 +1,12 @@
 import {
+    getBase64EncodedWireTransaction,
+    getTransactionDecoder,
+    isSolanaError,
+    SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+    SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED,
+    type Base64EncodedWireTransaction,
+} from "@solana/kit";
+import {
     Connection,
     Keypair,
     PublicKey,
@@ -18,7 +26,7 @@ import { Prisma, prisma, type Withdrawal } from "@solmarket/database";
 import type { WithdrawalDTO, WithdrawalFailure } from "@solmarket/types";
 import { ENV } from "../config/config.env";
 import { decrypt_secret_key } from "./service.crypto";
-import { format_amount } from "./service.wallet";
+import { format_amount, get_rpc } from "./service.wallet";
 
 export interface WithdrawInput {
     userId: string;
@@ -56,7 +64,7 @@ const MIN_WITHDRAW_USDC = 1;
 const MEMO_PROGRAM = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 
 interface PreparedWithdrawal {
-    transaction: Buffer;
+    transaction: Base64EncodedWireTransaction;
     signature: string;
     genesis_hash: string;
     blockhash_slot: bigint;
@@ -171,12 +179,28 @@ export default class SolanaWithdrawService {
 
         if (prepared) {
             try {
-                await connection.sendRawTransaction(prepared.transaction, {
-                    skipPreflight: false,
-                    preflightCommitment: "confirmed",
-                });
+                await get_rpc()
+                    .sendTransaction(prepared.transaction, {
+                        encoding: "base64",
+                        skipPreflight: false,
+                        preflightCommitment: "confirmed",
+                    })
+                    .send();
             } catch (err) {
-                // An RPC error cannot tell us whether the signed transaction landed.
+                if (
+                    isSolanaError(
+                        err,
+                        SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+                    ) &&
+                    !isSolanaError(err.cause, SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED)
+                ) {
+                    await prisma.withdrawal.updateMany({
+                        where: { id: row.id, status: "PROCESSING" },
+                        data: { status: "FAILED", failureCode: "TRANSACTION_FAILED" },
+                    });
+                    return withdrawal_dto(await prisma.withdrawal.findUniqueOrThrow({ where }));
+                }
+                // Other RPC errors leave open the possibility that the transaction landed.
                 console.error("[withdraw] submission outcome unknown", row.id, err);
             }
         }
@@ -246,7 +270,9 @@ export default class SolanaWithdrawService {
         if (!tx.signature) throw new Error("withdrawal transaction is missing its signature");
 
         return {
-            transaction: tx.serialize(),
+            transaction: getBase64EncodedWireTransaction(
+                getTransactionDecoder().decode(tx.serialize()),
+            ),
             signature: bs58.encode(tx.signature),
             genesis_hash,
             blockhash_slot: BigInt(context.slot),

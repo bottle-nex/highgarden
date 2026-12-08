@@ -16,7 +16,7 @@ const USDC_DECIMALS = 6;
 const USDC_DIVISOR = 10n ** BigInt(USDC_DECIMALS);
 
 let rpc_singleton: Rpc<SolanaRpcApi> | null = null;
-function get_rpc(): Rpc<SolanaRpcApi> {
+export function get_rpc(): Rpc<SolanaRpcApi> {
     if (!rpc_singleton) {
         rpc_singleton = createSolanaRpc(ENV.SERVER_SOLANA_RPC_URL);
     }
