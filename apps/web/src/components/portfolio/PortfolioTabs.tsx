@@ -61,7 +61,11 @@ export default function PortfolioTabs(): JSX.Element {
                 <div className="relative w-full sm:flex-1">
                     <LuSearch className="absolute left-3 top-1/2 -translate-y-1/2 text-white/40 size-4" />
                     <Input
-                        placeholder="Search markets"
+                        placeholder={
+                            activeTab === 'History'
+                                ? 'Search markets, addresses, or amounts'
+                                : 'Search markets'
+                        }
                         value={searchQuery}
                         onChange={(event) => setSearchQuery(event.target.value)}
                         className="h-10 pl-9 bg-dark-base border-white/8 rounded-lg w-full text-sm placeholder:text-white/30 focus-visible:border-white/20"
