@@ -31,14 +31,14 @@ markets_router.get("/:id/trades", rl.read, GetRecentTradesController.process);
 markets_router.get("/:id/news", rl.read, GetMarketNewsController.process);
 markets_router.get("/:id/polymarket-comments", rl.read, GetPolymarketCommentsController.process);
 markets_router.get("/:id/comments", rl.read, ListCommentsController.process);
-markets_router.post("/:id/comments", rl.mutate, requireAuth, CreateCommentController.process);
-markets_router.post("/:id/quote", rl.trade, requireAuth, QuoteController.process);
-markets_router.post("/:id/place-order", rl.trade, requireAuth, PlaceOrderController.process);
-markets_router.post("/:id/claim", rl.mutate, requireAuth, ClaimController.process);
+markets_router.post("/:id/comments", requireAuth, rl.mutate, CreateCommentController.process);
+markets_router.post("/:id/quote", requireAuth, rl.trade, QuoteController.process);
+markets_router.post("/:id/place-order", requireAuth, rl.trade, PlaceOrderController.process);
+markets_router.post("/:id/claim", requireAuth, rl.mutate, ClaimController.process);
 // Hedge-first trade endpoint (PR 2/5). Disabled by default behind the
 // SERVER_TRADE_ENDPOINT_ENABLED env var; set to "true" once stable to flip
 // the frontend onto this path. Coexists with /quote + /place-order during
 // migration; the legacy two-call flow remains functional until PR 5.
-markets_router.post("/:id/trade", rl.trade, requireAuth, TradeController.process);
+markets_router.post("/:id/trade", requireAuth, rl.trade, TradeController.process);
 
 export default markets_router;

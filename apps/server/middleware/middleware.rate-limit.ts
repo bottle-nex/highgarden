@@ -9,6 +9,10 @@ import ResponseWriter from "../services/service.response";
 // Limits are intentionally tiered, not global. A single cap would
 // either let auth brute-force through or block the UI's market-read
 // polling. Tune via the BUCKETS table below; restart picks up changes.
+//
+// "user_or_ip" limiters must run AFTER requireAuth. It sets req.user;
+// without it the limiter falls back to the IP, and everyone on the same
+// network shares one limit.
 
 type BucketName =
     | "auth_strict"
