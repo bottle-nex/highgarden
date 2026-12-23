@@ -3,6 +3,10 @@ import { apiClient } from '@/lib/client.axios';
 export interface WalletSnapshot {
     publicKey: string;
     usdcBalance: { uiAmount: number; uiAmountString: string; decimals: number };
+    /** Money reserved by waiting limit BUY orders. */
+    heldUsd: number;
+    /** What can be spent or withdrawn right now (balance minus held). */
+    availableUsd: number;
     usdcMint: string;
     network: string;
 }

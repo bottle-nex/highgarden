@@ -6,6 +6,9 @@ import { usePortfolioSync } from '@/hooks/usePortfolioSync';
 import ResolvedPanel from './ResolvedPanel';
 import AwaitingResolutionPanel from './AwaitingResolutionPanel';
 import TradeForm from './TradeForm';
+import LimitOrderForm from './LimitOrderForm';
+import { useOrdersSync } from '@/hooks/useOrdersSync';
+import { Button } from '@/components/ui/button';
 
 interface Props {
     market: MarketDTO;
@@ -41,6 +44,8 @@ function useSlotEnded(end_at: string | Date | null | undefined, enabled: boolean
 
 export default function EventTradePanel({ market }: Props): JSX.Element {
     usePortfolioSync();
+    useOrdersSync();
+    const [mode, set_mode] = useState<'MARKET' | 'LIMIT'>('MARKET');
 
     const is_resolved = market.status === 'RESOLVED';
     // Intermediate state: slot's wall-clock window has passed but the
@@ -64,7 +69,26 @@ export default function EventTradePanel({ market }: Props): JSX.Element {
             ) : is_awaiting_resolution ? (
                 <AwaitingResolutionPanel />
             ) : (
-                <TradeForm market={market} />
+                <>
+                    <div className="flex gap-1 px-3 sm:px-5 pt-3 sm:pt-4">
+                        {(['MARKET', 'LIMIT'] as const).map((m) => (
+                            <Button
+                                key={m}
+                                variant={mode === m ? 'default' : 'ghost'}
+                                size="sm"
+                                onClick={() => set_mode(m)}
+                                className="rounded-full"
+                            >
+                                {m === 'MARKET' ? 'Market' : 'Limit'}
+                            </Button>
+                        ))}
+                    </div>
+                    {mode === 'LIMIT' ? (
+                        <LimitOrderForm market={market} />
+                    ) : (
+                        <TradeForm market={market} />
+                    )}
+                </>
             )}
         </motion.aside>
     );

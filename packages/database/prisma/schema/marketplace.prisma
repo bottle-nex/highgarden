@@ -41,6 +41,7 @@ model Market {
   listing           Listing?
   bookmarks         Bookmark[]
   platformInventory PlatformInventory[]
+  limitOrders       LimitOrder[]
 
   @@unique([id, polyMarketId])
   @@unique([id, solanaMarketPda])

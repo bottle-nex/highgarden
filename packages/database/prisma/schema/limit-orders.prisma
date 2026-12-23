@@ -1,0 +1,70 @@
+/// A user's resting limit order. The money (BUY) or shares (SELL) stay in the
+/// user's custodial wallet; the "hold" is derived from these rows, so closing
+/// an order frees the hold in the same write. See OrderHoldsService.
+model LimitOrder {
+  id       String @id @default(cuid())
+  userId   String
+  user     User   @relation(fields: [userId], references: [id])
+  marketId String
+  market   Market @relation(fields: [marketId], references: [id])
+
+  side            Side
+  outcome         Outcome
+  /// Worst price the user accepts, in cents, with the platform spread
+  /// already included. BUY never pays more, SELL never gets less.
+  limitPriceCents Int
+  size            Int
+  filledSize      Int     @default(0)
+  /// Sum of price * size over confirmed fills, in cents.
+  filledCostCents Int     @default(0)
+
+  status      LimitOrderStatus       @default(OPEN)
+  closeReason LimitOrderCloseReason?
+  /// Code for why the order could not fill on the last try. Null means the
+  /// market has simply not reached the price.
+  waitReason  String?
+
+  /// Nonce of the fill attempt in progress. Non-null = nobody else may start
+  /// a fill or close the order. This is what stops a double fill.
+  pendingNonce      String?   @unique
+  pendingSize       Int       @default(0)
+  /// Set when the user cancels while a fill is in progress. The order closes
+  /// as soon as that fill has a final result.
+  cancelRequestedAt DateTime?
+
+  /// When the user wants the order to end. Null = when the market ends.
+  expiresAt DateTime?
+  /// Client-made id so a double click or retry cannot place two orders.
+  requestId String
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  closedAt  DateTime?
+
+  executions LimitOrderExecution[]
+
+  @@unique([userId, requestId])
+  @@index([status, marketId])
+  @@index([userId, status])
+  @@index([userId, closedAt])
+}
+
+model LimitOrderExecution {
+  id             String                    @id @default(cuid())
+  orderId        String
+  order          LimitOrder                @relation(fields: [orderId], references: [id])
+  /// Same nonce as Quote.nonce and the on-chain UsedNonce account.
+  nonce          String                    @unique
+  priceCents     Int
+  size           Int
+  status         LimitOrderExecutionStatus @default(PENDING)
+  /// Solana rejects the fill after this time, so a missing nonce account
+  /// after it proves the fill never happened.
+  quoteExpiresAt DateTime
+  txSig          String?
+  error          String?
+  createdAt      DateTime                  @default(now())
+  settledAt      DateTime?
+
+  @@index([orderId, status])
+}

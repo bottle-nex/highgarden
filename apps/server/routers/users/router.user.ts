@@ -7,6 +7,8 @@ import { ensure_user_has_keypair } from "../../services/service.keypair";
 import { get_user_usdc_balance } from "../../services/service.wallet";
 import PortfolioService from "../../services/service.portfolio";
 import SolanaWithdrawService, { WithdrawError } from "../../services/service.solana-withdraw";
+import OrderHoldsService from "../../services/service.order-holds";
+import { WalletBusyError } from "../../services/service.user-lock";
 import { services } from "../../index";
 import { ENV } from "../../config/config.env";
 
@@ -63,12 +65,24 @@ user_router.get("/me", rl.read, requireAuth, async (req, res) => {
 user_router.get("/me/wallet", rl.read, requireAuth, async (req, res) => {
     try {
         const publicKey = await ensure_user_has_keypair(req.user!.id);
-        const usdcBalance = await get_user_usdc_balance(publicKey);
+        const [usdcBalance, held_cents] = await Promise.all([
+            get_user_usdc_balance(publicKey),
+            OrderHoldsService.held_usdc_cents(req.user!.id),
+        ]);
+        const heldUsd = held_cents / 100;
         return ResponseWriter.success(
             res,
             {
                 publicKey,
                 usdcBalance,
+                /** Money reserved by waiting BUY orders. */
+                heldUsd,
+                /** What the user can spend or withdraw right now. Rounded
+                 *  down to the 6 decimals USDC has. */
+                availableUsd: Math.max(
+                    0,
+                    Math.floor((usdcBalance.uiAmount - heldUsd) * 1e6 + 1e-3) / 1e6,
+                ),
                 usdcMint: ENV.SERVER_USDC_MINT,
                 network: derive_network_label(ENV.SERVER_SOLANA_RPC_URL),
             },
@@ -161,15 +175,17 @@ user_router.post("/me/withdraw", rl.withdraw, requireAuth, async (req, res) => {
         return ResponseWriter.invalid_data(res, "uiAmount must be a number");
 
     try {
-        const result = await withdraw_service.withdraw_usdc({
-            userId: req.user!.id,
-            destination,
-            uiAmount: ui_amount,
-        });
+        const user_id = req.user!.id;
+        const result = await services.user_lock.run(user_id, () =>
+            withdraw_service.withdraw_usdc({ userId: user_id, destination, uiAmount: ui_amount }),
+        );
         return ResponseWriter.success(res, result, "Withdrawn");
     } catch (err) {
         if (err instanceof WithdrawError) {
             return ResponseWriter.error(res, err.code, err.message, undefined, 409);
+        }
+        if (err instanceof WalletBusyError) {
+            return ResponseWriter.error(res, "WALLET_BUSY", err.message, undefined, 409);
         }
         console.error("[users/me/withdraw]", err);
         const msg = err instanceof Error ? err.message : "withdraw failed";

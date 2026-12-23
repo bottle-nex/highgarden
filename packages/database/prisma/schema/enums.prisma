@@ -85,3 +85,36 @@ enum SolDepositStatus {
   COMPLETED
   FAILED
 }
+
+/// Lifecycle of a user's limit order.
+///   OPEN             : waiting, nothing filled yet
+///   PARTIALLY_FILLED : waiting, some shares already filled
+///   FILLED           : every share filled
+///   CANCELLED        : closed by the user (filledSize may be > 0)
+///   EXPIRED          : closed by time, or because the market ended (filledSize may be > 0)
+enum LimitOrderStatus {
+  OPEN
+  PARTIALLY_FILLED
+  FILLED
+  CANCELLED
+  EXPIRED
+}
+
+enum LimitOrderCloseReason {
+  FILLED
+  USER_CANCELLED
+  TIME_EXPIRED
+  MARKET_ENDED
+  MARKET_RESOLVED
+  MARKET_CANCELLED
+}
+
+/// One on-chain attempt to fill (part of) a limit order.
+///   PENDING   : sent or about to be sent, result not known yet
+///   CONFIRMED : landed on Solana and counted into the order
+///   FAILED    : proven to never land, nothing was charged
+enum LimitOrderExecutionStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+}

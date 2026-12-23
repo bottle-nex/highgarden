@@ -29,9 +29,18 @@ export default class BookCache {
     private readonly asks = new Map<string, BookSide>();
     private readonly tops = new Map<string, TopOfBook>();
 
+    // eslint-disable-next-line no-unused-vars
+    private on_top_change: ((token_id: string) => void) | null = null;
+
     constructor(redis_url: string) {
         this.sub = new Redis(redis_url);
         this.sub.on("pmessage", (_pattern, channel, raw) => this.handle(channel, raw));
+    }
+
+    /** Calls `listener` after every book or price event of a tracked token. */
+    // eslint-disable-next-line no-unused-vars
+    public set_listener(listener: (token_id: string) => void): void {
+        this.on_top_change = listener;
     }
 
     public async track(token_ids: string[]): Promise<void> {
@@ -170,6 +179,7 @@ export default class BookCache {
         }
 
         this.recompute_top(token_id);
+        this.on_top_change?.(token_id);
     }
 
     private apply_snapshot(

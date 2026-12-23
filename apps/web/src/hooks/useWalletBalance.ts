@@ -10,6 +10,14 @@ interface State {
     refetch: () => Promise<void>;
 }
 
+const WALLET_CHANGED_EVENT = 'solmarket:wallet-changed';
+
+/** Tells every open wallet view to re-read the balance. Call it after any
+ *  change that moves money or holds, such as placing or cancelling an order. */
+export function announce_wallet_changed(): void {
+    window.dispatchEvent(new Event(WALLET_CHANGED_EVENT));
+}
+
 export function useWalletBalance(opts: { enabled: boolean }): State {
     const [data, set_data] = useState<WalletSnapshot | null>(null);
     const [loading, set_loading] = useState(false);
@@ -42,6 +50,16 @@ export function useWalletBalance(opts: { enabled: boolean }): State {
             return;
         }
         void refetch();
+    }, [opts.enabled, session, refetch]);
+
+    // Re-read when another part of the app says holds or balances changed.
+    useEffect(() => {
+        if (!opts.enabled || !session) return;
+        const on_changed = () => {
+            void refetch();
+        };
+        window.addEventListener(WALLET_CHANGED_EVENT, on_changed);
+        return () => window.removeEventListener(WALLET_CHANGED_EVENT, on_changed);
     }, [opts.enabled, session, refetch]);
 
     return { data, loading, error, refetch };

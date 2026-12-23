@@ -6,6 +6,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import PositionsTable from './PositionsTable';
 import HistoryTable from './HistoryTable';
+import OpenOrdersTable from './OpenOrdersTable';
+import OrderHistoryList from './OrderHistoryList';
 import { UpcomingBadge } from './UpcomingBadge';
 import { PORTFOLIO_TABS, type PortfolioTab } from './types';
 
@@ -18,19 +20,14 @@ export default function PortfolioTabs(): JSX.Element {
             case 'Positions':
                 return <PositionsTable />;
             case 'Open orders':
-                return (
-                    <div className="mt-6 py-16 px-6 text-center border border-white/8 bg-dark-base rounded-lg flex flex-col items-center gap-y-3">
-                        <UpcomingBadge label="Coming Soon" />
-                        <p className="text-white/85 text-sm font-medium">
-                            Open orders are on the way
-                        </p>
-                        <p className="text-white/45 text-xs max-w-sm leading-relaxed">
-                            Track and manage your pending limit orders here once they ship.
-                        </p>
-                    </div>
-                );
+                return <OpenOrdersTable />;
             case 'History':
-                return <HistoryTable search={searchQuery} />;
+                return (
+                    <>
+                        <OrderHistoryList />
+                        <HistoryTable search={searchQuery} />
+                    </>
+                );
         }
     };
 

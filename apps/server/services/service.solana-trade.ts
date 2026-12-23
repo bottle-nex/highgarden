@@ -5,6 +5,7 @@ import { prisma } from "@solmarket/database";
 import { SolmarketClient } from "@solmarket/contract";
 import { ENV } from "../config/config.env";
 import { decrypt_secret_key } from "./service.crypto";
+import { assert_wallet_lock_held } from "./service.user-lock";
 import chalk from "chalk";
 
 export interface PlaceOrderInput {
@@ -39,10 +40,12 @@ export default class SolanaTradeService {
         this.assert_quote_market(input.signedQuote, market_pda);
 
         const fee_payer = this.load_fee_payer_keypair();
-        const client = this.build_client(fee_payer);
+        const client = this.build_client();
         const ed25519_ix = this.build_ed25519_ix(input.signedQuote);
         const user_usdc = this.derive_user_usdc(user_keypair.publicKey);
         console.log(chalk.yellow("user usdc is : "), user_usdc);
+        // Last check before money moves. Stops here if the wallet lock was lost.
+        assert_wallet_lock_held(input.userId);
         const sig = await this.send_place_order(client, {
             user: user_keypair,
             fee_payer,
@@ -74,10 +77,45 @@ export default class SolanaTradeService {
         };
     }
 
+    /**
+     * Finds out what happened to a fill whose submit gave no clear answer
+     * (timeout, crash, lost connection).
+     *
+     *   landed    : it is on Solana. The Fill row is written if missing.
+     *   never     : proven that it did not and cannot happen.
+     *   undecided : no proof yet, ask again.
+     */
+    public async find_fill_outcome(args: {
+        userId: string;
+        marketDbId: string;
+        quote: Pick<
+            SignedQuoteWire,
+            "side" | "outcome" | "price" | "size" | "nonceHex" | "expiresAt"
+        >;
+    }): Promise<{ kind: "landed"; txSig: string } | { kind: "never" } | { kind: "undecided" }> {
+        const { nonceHex } = args.quote;
+        const fill = await prisma.fill.findUnique({
+            where: { nonce: nonceHex },
+            select: { solanaTxSig: true },
+        });
+        if (fill) return { kind: "landed", txSig: fill.solanaTxSig };
+
+        const client = this.build_client();
+        const nonce = Buffer.from(nonceHex, "hex");
+        const outcome = await client.fetchQuoteOutcome(nonce, args.quote.expiresAt);
+        if (outcome === "expired") return { kind: "never" };
+        if (outcome === "undecided") return { kind: "undecided" };
+
+        const tx_sig = await client.findNonceSignature(nonce);
+        if (!tx_sig) return { kind: "undecided" };
+        await this.record_fill_idempotent({ ...args, txSignature: tx_sig });
+        return { kind: "landed", txSig: tx_sig };
+    }
+
     private async record_fill_idempotent(args: {
         userId: string;
         marketDbId: string;
-        quote: SignedQuoteWire;
+        quote: Pick<SignedQuoteWire, "side" | "outcome" | "price" | "size" | "nonceHex">;
         txSignature: string;
     }): Promise<void> {
         const side = args.quote.side === 0 ? "BUY" : "SELL";
@@ -166,7 +204,7 @@ export default class SolanaTradeService {
         }
     }
 
-    private build_client(_user_keypair: Keypair): SolmarketClient {
+    private build_client(): SolmarketClient {
         const connection = new Connection(ENV.SERVER_SOLANA_RPC_URL, "confirmed");
         return new SolmarketClient({
             connection,

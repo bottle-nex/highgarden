@@ -10,6 +10,7 @@ import type MirrorControlPublisher from "../services/service.mirror-control";
 import type BookCache from "../services/service.book-cache";
 import SpreadService from "../services/service.spread";
 import type { MarketLifecycleEvent } from "../services/service.market-lifecycle";
+import type { UserOrderEvent } from "../services/service.limit-orders";
 
 export interface CustomWebSocket extends WebSocket, CustomWebSocketFields {}
 
@@ -61,6 +62,7 @@ export default class SocketServer {
             mirror_control,
             book_cache,
             this.handle_lifecycle.bind(this),
+            this.handle_user_order.bind(this),
         );
 
         this.allowed_origins = this.build_allowed_origins();
@@ -471,6 +473,15 @@ export default class SocketServer {
             `winningOutcome=${event.winningOutcome}`,
             `sent=${sent}`,
         );
+    }
+
+    /** Sends a limit-order change to its owner only. Guests never match,
+     *  because their socket has no user. */
+    private handle_user_order({ userId, ...payload }: UserOrderEvent): void {
+        for (const ws of this.socket_mapping.values()) {
+            if (ws.user?.id !== userId) continue;
+            this.send(ws, { type: SERVER_MESSAGE_TYPE.ORDER_UPDATE, payload });
+        }
     }
 
     public snapshot_clients(): Map<string, number> {

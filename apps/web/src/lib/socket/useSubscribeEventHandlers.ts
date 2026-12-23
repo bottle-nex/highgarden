@@ -15,8 +15,9 @@ export function useSubscribeEventHandlers() {
     useWebSocket();
 
     useEffect(() => {
+        // ORDER_UPDATE is handled by useOrdersSync, so it is not listed here.
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const handlers_map: Record<SERVER_MESSAGE_TYPE, (msg: any) => void> = {
+        const handlers_map: Partial<Record<SERVER_MESSAGE_TYPE, (msg: any) => void>> = {
             [SERVER_MESSAGE_TYPE.MARKET]: SocketEventHandlers.handle_market,
             [SERVER_MESSAGE_TYPE.SUBSCRIBED]: SocketEventHandlers.handle_subscribed,
             [SERVER_MESSAGE_TYPE.UNSUBSCRIBED]: SocketEventHandlers.handle_unsubscribed,
@@ -32,7 +33,7 @@ export function useSubscribeEventHandlers() {
         // `client` was null on the first commit and the server's initial
         // `book` frame arrived before re-registration on the second commit.
         for (const [type, handler] of Object.entries(handlers_map)) {
-            SingletonSocket.on(type as SERVER_MESSAGE_TYPE, handler);
+            if (handler) SingletonSocket.on(type as SERVER_MESSAGE_TYPE, handler);
         }
 
         return () => {

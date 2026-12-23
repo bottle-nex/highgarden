@@ -2,6 +2,10 @@ import type { Request, Response } from "express";
 import { z } from "zod";
 import ResponseWriter from "../../services/service.response";
 import SolanaTradeService from "../../services/service.solana-trade";
+import PreTradeValidator from "../../services/service.pre-trade-validator";
+import { TradeError } from "../../services/service.trade-errors";
+import { WalletBusyError } from "../../services/service.user-lock";
+import { services } from "../../index";
 
 const signed_quote_schema = z.object({
     market: z.string(),
@@ -26,6 +30,7 @@ const signed_quote_schema = z.object({
  */
 export default class PlaceOrderController {
     private static trade = new SolanaTradeService();
+    private static validator = new PreTradeValidator();
     /** Print the deprecation banner at most once per server start so we
      *  don't spam logs in production where the legacy path is still hot. */
     private static deprecation_warned = false;
@@ -47,14 +52,34 @@ export default class PlaceOrderController {
             );
         }
 
+        const user_id = req.user.id;
+        const quote = parsed.data;
         try {
-            const result = await PlaceOrderController.trade.place_order({
-                userId: req.user.id,
-                marketDbId: market_id,
-                signedQuote: parsed.data,
+            const result = await services.user_lock.run(user_id, async () => {
+                // Money and shares held by waiting limit orders are off limits.
+                await PlaceOrderController.validator.assert_affordable({
+                    userId: user_id,
+                    side: quote.side === 0 ? "BUY" : "SELL",
+                    outcome: quote.outcome === 0 ? "YES" : "NO",
+                    sizeShares: quote.size,
+                    priceCents: quote.price,
+                    marketDbId: market_id,
+                    marketPda: quote.market,
+                });
+                return PlaceOrderController.trade.place_order({
+                    userId: user_id,
+                    marketDbId: market_id,
+                    signedQuote: quote,
+                });
             });
             return ResponseWriter.success(res, result, "Order placed");
         } catch (err) {
+            if (err instanceof TradeError) {
+                return ResponseWriter.error(res, err.code, err.message, undefined, err.status);
+            }
+            if (err instanceof WalletBusyError) {
+                return ResponseWriter.error(res, "WALLET_BUSY", err.message, undefined, 409);
+            }
             console.error("[markets/place-order]", err);
             const msg = err instanceof Error ? err.message : "place_order failed";
             return ResponseWriter.error(res, "PLACE_ORDER_FAILED", msg, undefined, 500);

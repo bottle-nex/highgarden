@@ -8,6 +8,8 @@ import MarketLifecyclePublisher from "./service.market-lifecycle";
 import PriceHistoryCache from "./service.price-history-cache";
 import TokenIndex from "./service.token-index";
 import NewsService from "./service.news";
+import UserLockService from "./service.user-lock";
+import LimitOrdersService from "./service.limit-orders";
 import { ClobClient } from "../polymarket/clob";
 import SolanaAdminService from "./service.solana-admin";
 import NonceSweeperService from "./service.nonce-sweeper";
@@ -33,6 +35,8 @@ export default class Services {
     public sol_deposit_poller!: SolDepositPoller;
     public round_anchor!: RoundAnchorRecorder;
     public fast_resolver!: FastResolverService;
+    public user_lock!: UserLockService;
+    public limit_orders!: LimitOrdersService;
 
     public async boot(): Promise<void> {
         this.redis = new Redis(ENV.SERVER_REDIS_URL);
@@ -50,6 +54,13 @@ export default class Services {
         this.sol_deposit_poller = new SolDepositPoller(this.price_feed);
         this.round_anchor = new RoundAnchorRecorder();
         this.fast_resolver = new FastResolverService(this.solana_admin, this.market_lifecycle);
+        this.user_lock = new UserLockService(this.redis);
+        this.limit_orders = new LimitOrdersService({
+            redis: this.redis,
+            lock: this.user_lock,
+            book_cache: this.book_cache,
+            clob: this.clob,
+        });
         await this.token_index.start();
         this.nonce_sweeper.start();
         this.sol_deposit_poller.start();

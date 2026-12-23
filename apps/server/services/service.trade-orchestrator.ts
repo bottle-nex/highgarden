@@ -11,6 +11,7 @@ import SolanaTradeService from "./service.solana-trade";
 import InventoryNetterService, { type NettedConsumption } from "./service.inventory-netter";
 import PreTradeValidator from "./service.pre-trade-validator";
 import { TradeError } from "./service.trade-errors";
+import { WalletBusyError, type UserLock } from "./service.user-lock";
 
 // Re-export so existing consumers (controller.trade.ts) keep working
 // without changing their import path.
@@ -37,6 +38,13 @@ export interface TradeResult {
     requestId: string;
     /** True when Polymarket inventory was netted and no fresh order was placed. */
     nettedFromInventory: boolean;
+}
+
+/** One fill of a resting limit order, at a price that is already decided. */
+export interface LimitFill extends TradeRequest {
+    orderId: string;
+    /** Per share, spread included. Never worse than the user's limit. */
+    priceCents: number;
 }
 
 interface ResolvedMarket {
@@ -89,6 +97,107 @@ export default class TradeOrchestratorService {
     /** Lifetime-shared validator so the gamma + funder-balance TTL caches
      *  survive across trades. */
     private readonly preflight = new PreTradeValidator();
+
+    /**
+     * Runs a market trade inside the user's wallet lock, so its balance check
+     * and its spend cannot overlap with a limit fill, a new limit order or a
+     * withdrawal of the same user.
+     */
+    public async run_locked<T>(
+        lock: UserLock,
+        user_id: string,
+        work: () => Promise<T>,
+    ): Promise<T> {
+        try {
+            return await lock.run(user_id, work);
+        } catch (err) {
+            if (err instanceof WalletBusyError) {
+                throw new TradeError("WALLET_BUSY", 409, err.message);
+            }
+            throw err;
+        }
+    }
+
+    // ───────────────── Limit orders ─────────────────
+
+    /** Every check a market trade goes through, at the exact limit-fill price.
+     *  Throws TradeError and changes nothing. */
+    public async check_limit_fill(fill: LimitFill): Promise<void> {
+        const market = await this.validate(fill.marketDbId, fill.side, fill.outcome);
+        await this.preflight.assert_pretrade({
+            userId: fill.userId,
+            side: fill.side,
+            outcome: fill.outcome,
+            sizeShares: fill.sizeShares,
+            marketDbId: market.id,
+            marketPda: market.solanaMarketPda,
+            polymarketMarketId: market.polyMarketId,
+            tokenId: market.tokenId,
+            polymarketSide: market.polymarketSide,
+            topAskCents: null,
+            topBidCents: null,
+            mode: "no-hedge",
+            buyPriceCents: fill.priceCents,
+            ownOrderId: fill.orderId,
+        });
+        if (fill.side === "SELL") {
+            await this.preflight.assert_treasury_can_cover(fill.sizeShares, fill.priceCents);
+        }
+    }
+
+    /**
+     * Signs and submits one limit fill the same way as {@link execute_no_hedge},
+     * but at a price that is already decided. If this throws, the result is
+     * unknown: use {@link find_limit_fill_outcome} before trying again.
+     */
+    public async submit_limit_fill(
+        fill: LimitFill & { nonceHex: string; expiresAtUnix: number },
+    ): Promise<{ txSig: string }> {
+        const market = await this.validate(fill.marketDbId, fill.side, fill.outcome);
+        const signed = this.sign_quote_internally({
+            market_pda: market.solanaMarketPda,
+            side: fill.side,
+            outcome: fill.outcome,
+            price_cents: fill.priceCents,
+            size_shares: fill.sizeShares,
+            nonce: Buffer.from(fill.nonceHex, "hex"),
+            expires_at_unix: fill.expiresAtUnix,
+        });
+        await this.persist_quote(
+            market.id,
+            fill,
+            fill.priceCents,
+            fill.sizeShares,
+            signed,
+            fill.expiresAtUnix,
+        );
+        const result = await this.solana.place_order({
+            userId: fill.userId,
+            marketDbId: fill.marketDbId,
+            signedQuote: signed,
+        });
+        await this.mark_quote_consumed(fill.nonceHex);
+        return { txSig: result.txSignature };
+    }
+
+    public async find_limit_fill_outcome(
+        fill: LimitFill & { nonceHex: string; expiresAtUnix: number },
+    ) {
+        const outcome = await this.solana.find_fill_outcome({
+            userId: fill.userId,
+            marketDbId: fill.marketDbId,
+            quote: {
+                side: fill.side === "BUY" ? 0 : 1,
+                outcome: fill.outcome === "YES" ? 0 : 1,
+                price: fill.priceCents,
+                size: fill.sizeShares,
+                nonceHex: fill.nonceHex,
+                expiresAt: fill.expiresAtUnix,
+            },
+        });
+        if (outcome.kind === "landed") await this.mark_quote_consumed(fill.nonceHex);
+        return outcome;
+    }
 
     /**
      * TEST-ONLY: signs a quote at a fixed 50¢ price, persists the Quote
@@ -176,6 +285,7 @@ export default class TradeOrchestratorService {
             side: req.side,
             outcome: req.outcome,
             sizeShares: req.sizeShares,
+            marketDbId: market.id,
             marketPda: market.solanaMarketPda,
             polymarketMarketId: market.polyMarketId,
             tokenId: market.tokenId,
@@ -261,6 +371,7 @@ export default class TradeOrchestratorService {
             side: req.side,
             outcome: req.outcome,
             sizeShares: req.sizeShares,
+            marketDbId: market.id,
             marketPda: market.solanaMarketPda,
             polymarketMarketId: market.polyMarketId,
             tokenId: market.tokenId,
