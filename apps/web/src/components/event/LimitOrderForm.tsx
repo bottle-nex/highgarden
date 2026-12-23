@@ -5,7 +5,7 @@ import type { MarketDTO } from '@solmarket/types';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useRequireAuth } from '@/hooks/useRequireAuth';
-import { refresh_positions } from '@/hooks/useOrdersSync';
+import { refresh_holds } from '@/hooks/useOrdersSync';
 import orders_api, { OrderError } from '@/lib/api/orders';
 import { useWalletBalance } from '@/hooks/useWalletBalance';
 import { useOrdersStore } from '@/store/orders/useOrdersStore';
@@ -76,7 +76,7 @@ export default function LimitOrderForm({ market }: Props): JSX.Element {
                 requestId: request_id.current,
             });
             upsert(order);
-            refresh_positions();
+            refresh_holds();
             request_id.current = crypto.randomUUID();
             toast.success(
                 `Limit order placed: ${side === 'BUY' ? 'buy' : 'sell'} ${shares_n} ${outcome} at ${price_n}¢`,

@@ -101,6 +101,16 @@ interface LedgerLevel {
     available: number;
 }
 
+/** One saved price level: [price in hundredths of a cent, seen, available]. */
+export type SavedLevel = [number, number, number];
+export type SavedLevels = SavedLevel[];
+
+/** Saved form of one token's ledger, both sides. */
+export interface SavedBook {
+    bids: SavedLevels;
+    asks: SavedLevels;
+}
+
 /**
  * Remembers which shares of the public book we already gave to someone.
  *
@@ -147,6 +157,34 @@ export class LiquidityLedger {
     public forget(token_id: string): void {
         this.books.delete(LiquidityLedger.key(token_id, "bids"));
         this.books.delete(LiquidityLedger.key(token_id, "asks"));
+    }
+
+    /** Copies one token's memory into a plain object, so it can be saved. */
+    public export_token(token_id: string): SavedBook {
+        return {
+            bids: this.export_side(token_id, "bids"),
+            asks: this.export_side(token_id, "asks"),
+        };
+    }
+
+    /** Loads a memory saved by export_token. Replaces what this token had. */
+    public import_token(token_id: string, saved: SavedBook): void {
+        this.import_side(token_id, "bids", saved.bids);
+        this.import_side(token_id, "asks", saved.asks);
+    }
+
+    private export_side(token_id: string, book_side: BookSide): SavedLevels {
+        const book = this.books.get(LiquidityLedger.key(token_id, book_side));
+        if (!book) return [];
+        return [...book].map(([bp, l]): SavedLevel => [bp, l.seen, l.available]);
+    }
+
+    private import_side(token_id: string, book_side: BookSide, levels: SavedLevels): void {
+        if (levels.length === 0) return;
+        const book = new Map<number, LedgerLevel>(
+            levels.map(([bp, seen, available]) => [bp, { seen, available }]),
+        );
+        this.books.set(LiquidityLedger.key(token_id, book_side), book);
     }
 
     private adjust(token_id: string, book_side: BookSide, taken: TakenLevel[], sign: 1 | -1): void {

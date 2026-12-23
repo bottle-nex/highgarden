@@ -11,7 +11,7 @@ import type { OrderUpdatePayload } from "@solmarket/types";
 import type { FillWithQuote } from "../services/service.limit-order-engine";
 import type { RawBook } from "../services/service.limit-matching";
 import type { LimitFill } from "../services/service.trade-orchestrator";
-import type { UserLock } from "../services/service.user-lock";
+import { run_in_wallet_scope, type UserLock } from "../services/service.user-lock";
 
 // eslint-disable-next-line turbo/no-undeclared-env-vars
 const test_db = process.env.TEST_DATABASE_URL;
@@ -22,7 +22,7 @@ class LocalLock implements UserLock {
     private readonly tails = new Map<string, Promise<unknown>>();
     async run<T>(user_id: string, work: () => Promise<T>): Promise<T> {
         const before = this.tails.get(user_id) ?? Promise.resolve();
-        const mine = before.catch(() => {}).then(work);
+        const mine = before.catch(() => {}).then(() => run_in_wallet_scope(user_id, work));
         this.tails.set(user_id, mine);
         return mine;
     }
@@ -49,11 +49,20 @@ describe.skipIf(!test_db)("limit orders", () => {
         const { default: EnvService } = await import("../config/config.env");
         EnvService.parse_env();
         const { default: Engine } = await import("../services/service.limit-order-engine");
+        const { MemoryLiquidityStore } = await import("../services/service.liquidity-store");
         const { default: Store } = await import("../services/service.limit-order-store");
         const { default: Orders } = await import("../services/service.limit-orders");
         const { default: Holds } = await import("../services/service.order-holds");
         const { TradeError } = await import("../services/service.trade-errors");
-        return { prisma, Engine, Store, Orders, Holds, TradeError };
+        return {
+            prisma,
+            Engine,
+            Store,
+            Orders,
+            Holds,
+            TradeError,
+            MemoryLiquidityStore,
+        };
     }
 
     function make_world() {
@@ -73,10 +82,13 @@ describe.skipIf(!test_db)("limit orders", () => {
             quote_expiry_seconds: 5,
         };
         const store = new mods.Store();
+        // One memory for all engines in this test, like one shared Redis.
+        const liquidity = new mods.MemoryLiquidityStore();
         const make_engine = () =>
             new mods.Engine({
                 store,
                 lock,
+                liquidity,
                 spread_cents: 2,
                 quote_expiry_seconds: state.quote_expiry_seconds,
                 fills_enabled: true,

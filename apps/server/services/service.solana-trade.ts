@@ -5,6 +5,7 @@ import { prisma } from "@solmarket/database";
 import { SolmarketClient } from "@solmarket/contract";
 import { ENV } from "../config/config.env";
 import { decrypt_secret_key } from "./service.crypto";
+import { assert_wallet_lock_held } from "./service.user-lock";
 import chalk from "chalk";
 
 export interface PlaceOrderInput {
@@ -43,6 +44,8 @@ export default class SolanaTradeService {
         const ed25519_ix = this.build_ed25519_ix(input.signedQuote);
         const user_usdc = this.derive_user_usdc(user_keypair.publicKey);
         console.log(chalk.yellow("user usdc is : "), user_usdc);
+        // Last check before money moves. Stops here if the wallet lock was lost.
+        assert_wallet_lock_held(input.userId);
         const sig = await this.send_place_order(client, {
             user: user_keypair,
             fee_payer,

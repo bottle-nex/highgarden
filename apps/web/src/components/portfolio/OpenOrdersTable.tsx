@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import orders_api, { OrderError } from '@/lib/api/orders';
-import { refresh_positions } from '@/hooks/useOrdersSync';
+import { refresh_holds } from '@/hooks/useOrdersSync';
 import { selectOpenOrders, useOrdersStore } from '@/store/orders/useOrdersStore';
 import EmptyTabState from './EmptyTabState';
 import { OrderRow } from './OrderRows';
@@ -20,7 +20,7 @@ export default function OpenOrdersTable(): JSX.Element {
             const order = await orders_api.cancel(order_id);
             upsert(order);
             toast.success(order.message);
-            refresh_positions();
+            refresh_holds();
         } catch (err) {
             toast.error(err instanceof OrderError ? err.message : 'Could not cancel. Try again.');
         } finally {
@@ -34,7 +34,7 @@ export default function OpenOrdersTable(): JSX.Element {
             const orders = await orders_api.cancel_all();
             orders.forEach(upsert);
             toast.success(`Cancelled ${orders.length} order${orders.length === 1 ? '' : 's'}`);
-            refresh_positions();
+            refresh_holds();
         } catch (err) {
             toast.error(err instanceof OrderError ? err.message : 'Could not cancel. Try again.');
         } finally {

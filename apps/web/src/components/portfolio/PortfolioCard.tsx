@@ -26,7 +26,8 @@ export default function PortfolioCard(): JSX.Element {
     const cash_usd = wallet.data?.availableUsd ?? wallet.data?.usdcBalance.uiAmount ?? 0;
     const held_usd = wallet.data?.heldUsd ?? 0;
     const positions_usd = positions.reduce((sum, p) => sum + p.valueUsd, 0);
-    const total_usd = cash_usd + positions_usd;
+    // Held money still belongs to the user, so it counts in the total.
+    const total_usd = cash_usd + held_usd + positions_usd;
 
     return (
         <div className="border border-white/8 col-span-1 p-5 sm:p-6 bg-dark-base rounded-lg">

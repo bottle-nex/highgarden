@@ -3,21 +3,22 @@ import type { LimitOrderCloseReason } from "@solmarket/database";
 import type { OrderUpdatePayload } from "@solmarket/types";
 import type { TopOfBook } from "./service.book-cache";
 import {
-    LiquidityLedger,
     book_side_for,
     is_inside_limit,
     plan_fill,
     type BookSide,
+    type LiquidityLedger,
     type FillPlan,
     type RawBook,
     type TakenLevel,
 } from "./service.limit-matching";
+import { LiquidityBusyError, type LiquidityStore } from "./service.liquidity-store";
 import type LimitOrderStore from "./service.limit-order-store";
 import type { UndecidedFill, WaitingOrder } from "./service.limit-order-store";
 import { to_order_dto, type OrderWithMarket, type WaitReason } from "./service.limit-order-view";
 import { TradeError, type TradeErrorCode } from "./service.trade-errors";
 import type { LimitFill } from "./service.trade-orchestrator";
-import { WalletBusyError, type UserLock } from "./service.user-lock";
+import { WalletBusyError, assert_wallet_lock_held, type UserLock } from "./service.user-lock";
 
 const TICK_MS = 1_000;
 /** Shortest time between two direct book reads of one token. */
@@ -35,6 +36,15 @@ const MAX_READS_PER_TICK = 25;
 const MAX_PLAN_AGE_MS = 5_000;
 const BLOCKED_COOLDOWN_MS = 5_000;
 const LOCK_WAIT_MS = 4_000;
+/** Giving shares back must get through, or they stay marked as used (safe, but
+ *  it under-fills). So it waits longer than a normal read does. */
+const GIVE_BACK_WAIT_MS = 5_000;
+
+/** A fill that was planned and marked as started, before its lock is taken. */
+interface StartedFill {
+    order: WaitingOrder;
+    plan: FillPlan;
+}
 
 export type FillWithQuote = LimitFill & { nonceHex: string; expiresAtUnix: number };
 
@@ -68,6 +78,9 @@ export interface EngineOptions {
     publish: (user_id: string, update: OrderUpdatePayload) => void;
     spread_cents: number;
     quote_expiry_seconds: number;
+    /** Shared memory of book shares already given out. Must be the same for
+     *  every server process. */
+    liquidity: LiquidityStore;
     /** False = orders can still be cancelled and closed, but nothing fills. */
     fills_enabled: boolean;
 }
@@ -125,7 +138,6 @@ export function due_close_reason(order: WaitingOrder, now: number): LimitOrderCl
  */
 export default class LimitOrderEngine {
     private readonly opts: EngineOptions;
-    private readonly ledger = new LiquidityLedger();
     private readonly by_token = new Map<string, WaitingOrder[]>();
     private readonly reads = new Map<string, TokenReads>();
     private readonly in_flight = new Set<string>();
@@ -247,7 +259,6 @@ export default class LimitOrderEngine {
             if (next.has(token_id)) continue;
             this.by_token.delete(token_id);
             this.reads.delete(token_id);
-            this.ledger.forget(token_id);
             this.opts.prices.unfollow(token_id);
         }
         for (const [token_id, list] of next) {
@@ -324,12 +335,38 @@ export default class LimitOrderEngine {
         });
         if (!book) return;
 
-        // No awaits from here to the end of the loop: shares are given out in
-        // one go, so two checks cannot hand out the same ones.
-        this.ledger.observe(token_id, "bids", book.bids);
-        this.ledger.observe(token_id, "asks", book.asks);
+        // The planning runs inside the shared liquidity lock, so two checks
+        // (even in two server processes) cannot hand out the same shares.
         const planned_at = Date.now();
-        let started = 0;
+        const started: StartedFill[] = [];
+        try {
+            await this.opts.liquidity.run(token_id, (ledger) =>
+                this.plan_fills(token_id, book, ledger, planned_at, started),
+            );
+        } catch (err) {
+            // The memory was not saved, so none of these fills may start.
+            for (const { order } of started) this.in_flight.delete(order.id);
+            if (err instanceof LiquidityBusyError) return;
+            throw err;
+        }
+        reads.came_up_empty = started.length === 0;
+        for (const { order, plan } of started) {
+            void this.fill_and_clean_up(order, plan, planned_at);
+        }
+    }
+
+    /** Runs inside the liquidity lock. No awaits here: the shares are given
+     *  out in one go. Each started fill is marked in flight right away, so a
+     *  second check cannot plan it again. */
+    private plan_fills(
+        token_id: string,
+        book: RawBook,
+        ledger: LiquidityLedger,
+        planned_at: number,
+        started: StartedFill[],
+    ): void {
+        ledger.observe(token_id, "bids", book.bids);
+        ledger.observe(token_id, "asks", book.asks);
         for (const order of this.fillable(token_id, planned_at)) {
             const book_side = book_side_for(order.side);
             const plan = plan_fill({
@@ -337,15 +374,31 @@ export default class LimitOrderEngine {
                 limit_cents: order.limitPriceCents,
                 spread_cents: this.opts.spread_cents,
                 remaining: order.size - order.filledSize,
-                levels: this.ledger.available(token_id, book_side),
+                levels: ledger.available(token_id, book_side),
             });
             if (!plan) continue;
-            this.ledger.take(token_id, book_side, plan.taken);
+            ledger.take(token_id, book_side, plan.taken);
             this.in_flight.add(order.id);
-            started++;
-            void this.fill_and_clean_up(order, plan, planned_at);
+            started.push({ order, plan });
         }
-        reads.came_up_empty = started === 0;
+    }
+
+    /** Puts shares back in the shared memory. If that fails, the shares stay
+     *  marked as used. That is safe, it only under-fills. */
+    private async give_back(
+        token_id: string,
+        book_side: BookSide,
+        taken: TakenLevel[],
+    ): Promise<void> {
+        await this.opts.liquidity
+            .run(
+                token_id,
+                (ledger) => ledger.give_back(token_id, book_side, taken),
+                GIVE_BACK_WAIT_MS,
+            )
+            .catch((err) => {
+                console.error("[limit-orders] could not return shares to the book", token_id, err);
+            });
     }
 
     // ───────────────── Filling ─────────────────
@@ -363,14 +416,14 @@ export default class LimitOrderEngine {
                 LOCK_WAIT_MS,
             );
         } catch (err) {
-            // A busy wallet is normal (the user is trading). Try again soon.
+            // A busy wallet (or a lock lost mid-trade) is normal. Try again soon.
             if (!(err instanceof WalletBusyError)) {
                 console.error("[limit-orders] fill failed", order.id, err);
                 this.cool_down(order.id);
             }
         } finally {
             if (!used_shares) {
-                this.ledger.give_back(token_for(order), book_side_for(order.side), plan.taken);
+                await this.give_back(token_for(order), book_side_for(order.side), plan.taken);
             }
             this.in_flight.delete(order.id);
         }
@@ -407,6 +460,8 @@ export default class LimitOrderEngine {
         const ends_unix = Math.floor((order.expiresAt?.getTime() ?? Infinity) / 1000);
         const expires_at_unix = Math.min(now_unix + this.opts.quote_expiry_seconds, ends_unix);
         if (expires_at_unix <= now_unix) return false;
+        // Last check before the hold changes. Stops here if the lock was lost.
+        assert_wallet_lock_held(order.userId);
         const quoted = {
             ...fill,
             nonceHex: randomBytes(16).toString("hex"),
@@ -450,7 +505,7 @@ export default class LimitOrderEngine {
         const shares = this.set_aside.get(nonce);
         this.set_aside.delete(nonce);
         if (shares && !result.landed) {
-            this.ledger.give_back(shares.token_id, shares.book_side, shares.taken);
+            await this.give_back(shares.token_id, shares.book_side, shares.taken);
         }
         if (!settled) return;
         this.publish(

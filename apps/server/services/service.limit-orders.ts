@@ -17,7 +17,8 @@ import LimitOrderStore from "./service.limit-order-store";
 import { to_order_dto, type OrderWithMarket } from "./service.limit-order-view";
 import PreTradeValidator from "./service.pre-trade-validator";
 import TradeOrchestratorService from "./service.trade-orchestrator";
-import { WalletBusyError, type UserLock } from "./service.user-lock";
+import { RedisLiquidityStore } from "./service.liquidity-store";
+import { WalletBusyError, assert_wallet_lock_held, type UserLock } from "./service.user-lock";
 
 /** Keeps one user from filling the engine with thousands of orders. */
 const MAX_WAITING_PER_USER = 100;
@@ -98,6 +99,7 @@ export default class LimitOrdersService {
             publish: (user_id, update) => this.publish(user_id, update),
             spread_cents: ENV.SERVER_QUOTE_SPREAD_CENTS,
             quote_expiry_seconds: ENV.SERVER_QUOTE_EXPIRY_SECONDS,
+            liquidity: new RedisLiquidityStore(this.deps.redis),
             fills_enabled: ENV.SERVER_LIMIT_ORDERS_ENABLED,
         });
         book_cache.set_listener((token_id) => engine.on_price_change(token_id));
@@ -148,6 +150,8 @@ export default class LimitOrdersService {
         // An end time after the market end means the same as "until the market
         // ends", so store it that way.
         const ends_first = args.expiresAt !== null && args.expiresAt < market.endAt;
+        // Last check before the new hold is written. Stops here if the lock was lost.
+        assert_wallet_lock_held(args.userId);
         return this.store.create({
             userId: args.userId,
             marketId: market.id,

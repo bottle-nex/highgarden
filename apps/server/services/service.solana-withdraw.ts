@@ -1,4 +1,5 @@
 import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { assert_wallet_lock_held } from "./service.user-lock";
 import {
     createAssociatedTokenAccountInstruction,
     createTransferInstruction,
@@ -153,6 +154,8 @@ export default class SolanaWithdrawService {
         tx.feePayer = fee_payer.publicKey;
         tx.sign(fee_payer, user_keypair);
 
+        // Last check before money leaves. Stops here if the wallet lock was lost.
+        assert_wallet_lock_held(input.userId);
         let signature: string;
         try {
             signature = await connection.sendRawTransaction(tx.serialize(), {
