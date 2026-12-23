@@ -1,11 +1,18 @@
-import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import {
+    Connection,
+    Keypair,
+    PublicKey,
+    SystemProgram,
+    Transaction,
+    type ParsedInstruction,
+} from "@solana/web3.js";
 import {
     createAssociatedTokenAccountInstruction,
     createMintToInstruction,
     getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import bs58 from "bs58";
-import { prisma } from "@solmarket/database";
+import { prisma, type SolDeposit } from "@solmarket/database";
 import { ENV } from "../config/config.env";
 import CoinGeckoPriceFeed from "./service.price-feed";
 
@@ -13,6 +20,26 @@ interface Candidate {
     userId: string;
     custodialPublicKey: string;
 }
+
+type InFlightStatus = "DETECTED" | "SWEEPING" | "SWEPT";
+const IN_FLIGHT: InFlightStatus[] = ["DETECTED", "SWEEPING", "SWEPT"];
+
+/** What the chain says about a transaction from before a restart. */
+type TxOutcome =
+    | { kind: "landed"; signature: string }
+    /** Could still land. Check again on the next tick. */
+    | { kind: "pending" }
+    /** Can never land, so sending a new one is safe. */
+    | { kind: "not_landed" };
+
+/** A transaction is dead 150 blocks after its blockhash. The extra 50
+ *  covers RPC nodes that are a little behind each other. */
+const TX_EXPIRY_BLOCKS = 200;
+
+const HISTORY_PAGE_SIZE = 1000;
+
+/** Another process moved the row first. It owns the deposit now. */
+class DepositTakenError extends Error {}
 
 /** SOL has 9 decimals; USDC has 6. Converting at rate `r¢/SOL`:
  *      micro_usdc = (lamports × r × 10_000) / 1e9
@@ -31,14 +58,21 @@ const USDC_PER_CENT = BigInt(10_000);
  *   3. Mints USDC of equivalent value to the user's USDC ATA (creating
  *      the ATA if it doesn't exist). Admin keypair is the mint authority.
  *      Updates row to `COMPLETED`.
- *   4. On any failure, flips the row to `FAILED` with the error message
- *      truncated to 500 chars. Manual cleanup required by ops.
+ *   4. On an error before the sweep is signed, flips the row to `FAILED`:
+ *      nothing moved, so the SOL is picked up again as a new deposit. On a
+ *      later error the row stays in flight, because the transaction may
+ *      have landed. The error is saved and a later tick continues the row.
  *
  * Single-flight per tick — if the previous tick is still processing,
  * the new one returns immediately. In-flight rows per user (DETECTED /
  * SWEEPING / SWEPT) prevent a second deposit from being detected for
  * the same user mid-processing; the next tick after completion picks up
  * any additional SOL.
+ *
+ * Restarts and errors: each tick first finishes in-flight rows that nobody in this
+ * process is working on. Each signature is saved BEFORE its transaction is
+ * sent, so afterwards we can ask the chain what happened. A sweep or
+ * mint is only sent again once the old one can no longer land.
  */
 export default class SolDepositPoller {
     private timer: ReturnType<typeof setInterval> | null = null;
@@ -50,6 +84,10 @@ export default class SolDepositPoller {
      *  requires an RPC roundtrip; the value is a network constant so we
      *  only ever fetch it once per process. */
     private rent_exempt_min_lamports: number | null = null;
+    /** Users whose deposit this process is working on right now. */
+    private readonly active_users = new Set<string>();
+    /** Row + step → block height after which its old tx cannot land. */
+    private readonly expiry_heights = new Map<string, number>();
 
     // eslint-disable-next-line no-unused-vars
     constructor(private readonly price_feed: CoinGeckoPriceFeed) {}
@@ -84,8 +122,7 @@ export default class SolDepositPoller {
      * Manually trigger a single check for one user — used by the "I just
      * deposited, check now" endpoint so users don't have to wait the full
      * poll interval. Safe to call concurrently with the polling loop:
-     * the in-flight check below makes it a no-op if the user already has
-     * a deposit being processed.
+     * it is a no-op if the user already has a deposit being processed.
      */
     public async check_now(user_id: string): Promise<{ detected: boolean }> {
         const row = await prisma.user.findUnique({
@@ -105,6 +142,8 @@ export default class SolDepositPoller {
         if (this.running) return;
         this.running = true;
         try {
+            // Before the balance scan: a swept wallet looks empty there.
+            await this.resume_unfinished();
             const candidates = await this.list_candidates();
             for (const c of candidates) {
                 try {
@@ -135,19 +174,220 @@ export default class SolDepositPoller {
     }
 
     /**
+     * Continues deposits that a restart or an error left in flight. Rows this
+     * process is already working on (via `check_now`) are skipped.
+     */
+    private async resume_unfinished(): Promise<void> {
+        const rows = await prisma.solDeposit.findMany({
+            where: { status: { in: IN_FLIGHT } },
+            orderBy: { createdAt: "asc" },
+            select: { id: true, userId: true },
+        });
+        for (const { id, userId } of rows) {
+            if (this.active_users.has(userId)) continue;
+            this.active_users.add(userId);
+            try {
+                // Re-read under the lock: the list may be out of date.
+                const row = await prisma.solDeposit.findUnique({ where: { id } });
+                if (row) await this.resume_one(row);
+            } catch (err) {
+                console.error(
+                    `[sol-deposit-poller] resume failed for deposit=${id}`,
+                    (err as Error)?.message ?? err,
+                );
+            } finally {
+                this.active_users.delete(userId);
+            }
+        }
+    }
+
+    /**
+     * Asks the chain how far the deposit got, records that, then runs
+     * whatever is left. An RPC error while asking leaves the row as it is,
+     * so the next tick tries again.
+     */
+    private async resume_one(row: SolDeposit): Promise<void> {
+        if (row.status === "DETECTED" || row.status === "SWEEPING") {
+            const sweep = await this.check_old_tx(row, "sweep");
+            if (sweep.kind === "pending") return;
+            if (sweep.kind === "landed") {
+                row = await this.move_row(row, { status: "SWEPT", sweepTxSig: sweep.signature });
+            }
+        }
+        if (row.status === "SWEPT") {
+            const mint = await this.check_old_tx(row, "mint");
+            if (mint.kind === "pending") return;
+            if (mint.kind === "landed") {
+                await this.move_row(row, {
+                    status: "COMPLETED",
+                    mintTxSig: mint.signature,
+                    completedAt: new Date(),
+                    error: null,
+                });
+                return;
+            }
+        }
+        if (row.status === "COMPLETED" || row.status === "FAILED") return;
+        if (row.status !== "SWEPT") {
+            // The sweep never happened. If the SOL is gone too, it can never
+            // succeed, and retrying forever would block new deposits.
+            const balance = await this.get_connection().getBalance(
+                new PublicKey(row.custodialPubkey),
+                "confirmed",
+            );
+            if (BigInt(balance) < row.solLamports + BigInt(await this.get_effective_reserve())) {
+                const reason = "sweep never landed and the wallet no longer holds the SOL";
+                await this.move_row(row, { status: "FAILED", error: reason });
+                throw new Error(reason);
+            }
+        }
+        console.log(`[sol-deposit-poller] resuming deposit=${row.id} from ${row.status}`);
+        await this.run_deposit(row);
+    }
+
+    private async check_old_tx(row: SolDeposit, step: "sweep" | "mint"): Promise<TxOutcome> {
+        const conn = this.get_connection();
+        const key = `${row.id}:${step}`;
+        // Read the height BEFORE looking for the tx. The other way round, it
+        // could land between the two reads and be called "not landed".
+        const finalized_height = await conn.getBlockHeight("finalized");
+
+        const saved_sig = step === "sweep" ? row.sweepTxSig : row.mintTxSig;
+        let signature: string | null = null;
+        if (saved_sig) {
+            const { value } = await conn.getSignatureStatuses([saved_sig], {
+                searchTransactionHistory: true,
+            });
+            const status = value[0];
+            if (status && status.confirmationStatus !== "processed") {
+                if (status.err) {
+                    this.expiry_heights.delete(key);
+                    return { kind: "not_landed" };
+                }
+                signature = saved_sig;
+            }
+        } else {
+            // Rows from older server versions can have a sent tx with no
+            // saved signature.
+            signature = await this.find_unsaved_tx(row, step);
+        }
+        if (signature) {
+            this.expiry_heights.delete(key);
+            return { kind: "landed", signature };
+        }
+
+        // The tx was signed before we first saw this row, so it must be dead
+        // TX_EXPIRY_BLOCKS after that moment.
+        const expiry_height = this.expiry_heights.get(key);
+        if (expiry_height === undefined) {
+            const height = await conn.getBlockHeight("confirmed");
+            this.expiry_heights.set(key, height + TX_EXPIRY_BLOCKS);
+            return { kind: "pending" };
+        }
+        if (finalized_height <= expiry_height) return { kind: "pending" };
+
+        this.expiry_heights.delete(key);
+        if (!(await this.rpc_history_covers(row.createdAt))) {
+            // "Not found" proves nothing here. Sending again could pay twice.
+            const reason = `cannot tell if the ${step} landed: RPC history does not go back far enough`;
+            await this.move_row(row, { status: "FAILED", error: reason });
+            throw new Error(reason);
+        }
+        return { kind: "not_landed" };
+    }
+
+    /** Finds this row's sweep or mint on chain by its exact accounts and amount. */
+    private async find_unsaved_tx(row: SolDeposit, step: "sweep" | "mint"): Promise<string | null> {
+        const conn = this.get_connection();
+        const custodial = new PublicKey(row.custodialPubkey);
+        const mint = new PublicKey(ENV.SERVER_USDC_MINT);
+        const ata = getAssociatedTokenAddressSync(mint, custodial);
+        const admin = this.get_admin_keypair().publicKey.toBase58();
+
+        const is_match = (ix: ParsedInstruction): boolean => {
+            const info = ix.parsed?.info;
+            if (step === "sweep") {
+                return (
+                    ix.program === "system" &&
+                    ix.parsed?.type === "transfer" &&
+                    info.source === row.custodialPubkey &&
+                    info.destination === admin &&
+                    BigInt(info.lamports) === row.solLamports
+                );
+            }
+            return (
+                ix.program === "spl-token" &&
+                ix.parsed?.type === "mintTo" &&
+                info.mint === mint.toBase58() &&
+                info.account === ata.toBase58() &&
+                info.mintAuthority === admin &&
+                BigInt(info.amount) === row.usdcMintedRaw
+            );
+        };
+
+        // One minute of slack for a server clock that runs ahead.
+        const since_sec = Math.floor(row.createdAt.getTime() / 1000) - 60;
+        let before: string | undefined;
+        let page_size: number;
+        do {
+            const page = await conn.getSignaturesForAddress(
+                step === "sweep" ? custodial : ata,
+                { before, limit: HISTORY_PAGE_SIZE },
+                "confirmed",
+            );
+            for (const { signature, err, blockTime } of page) {
+                if (blockTime && blockTime < since_sec) return null;
+                if (err) continue;
+                const tx = await conn.getParsedTransaction(signature, {
+                    commitment: "confirmed",
+                    maxSupportedTransactionVersion: 0,
+                });
+                if (!tx) throw new Error(`could not load tx ${signature}`);
+                const found = tx.transaction.message.instructions.some(
+                    (ix) => "parsed" in ix && is_match(ix),
+                );
+                if (!found) continue;
+                // Two deposits can have the same amount. Skip a tx that
+                // already belongs to another row.
+                const owner = await prisma.solDeposit.findFirst({
+                    where: { OR: [{ sweepTxSig: signature }, { mintTxSig: signature }] },
+                    select: { id: true },
+                });
+                if (!owner) return signature;
+            }
+            page_size = page.length;
+            before = page.at(-1)?.signature;
+        } while (page_size === HISTORY_PAGE_SIZE);
+        return null;
+    }
+
+    /** Some RPC nodes delete old blocks. */
+    private async rpc_history_covers(date: Date): Promise<boolean> {
+        const conn = this.get_connection();
+        const first_block = await conn.getFirstAvailableBlock();
+        if (first_block === 0) return true;
+        const first_time = await conn.getBlockTime(first_block);
+        return first_time !== null && first_time * 1000 <= date.getTime();
+    }
+
+    /**
      * Read balance → decide if it's a deposit → sweep + mint. Each user
      * is independent; one bad RPC doesn't block the rest of the tick.
      */
     private async check_one(c: Candidate): Promise<{ detected: boolean }> {
+        // `check_now` and the tick can run at the same time.
+        if (this.active_users.has(c.userId)) return { detected: false };
+        this.active_users.add(c.userId);
+        try {
+            return await this.detect_deposit(c);
+        } finally {
+            this.active_users.delete(c.userId);
+        }
+    }
+
+    private async detect_deposit(c: Candidate): Promise<{ detected: boolean }> {
         const conn = this.get_connection();
-        // Sweep reserve must be at least the rent-exempt minimum for a
-        // 0-byte system account, otherwise SystemProgram::transfer rejects
-        // with "account with insufficient funds for rent" — Solana doesn't
-        // allow a system account to exist below rent-exempt minimum.
-        const effective_reserve = Math.max(
-            ENV.SERVER_DEPOSIT_SWEEP_RESERVE_LAMPORTS,
-            await this.get_rent_exempt_min(),
-        );
+        const effective_reserve = await this.get_effective_reserve();
         const balance = await conn.getBalance(new PublicKey(c.custodialPublicKey), "confirmed");
         if (balance <= effective_reserve + ENV.SERVER_DEPOSIT_MIN_LAMPORTS) {
             return { detected: false };
@@ -170,7 +410,7 @@ export default class SolDepositPoller {
         // Status row gates concurrency at the per-user level so a second
         // tick before completion does nothing.
         const in_flight = await prisma.solDeposit.findFirst({
-            where: { userId: c.userId, status: { in: ["DETECTED", "SWEEPING", "SWEPT"] } },
+            where: { userId: c.userId, status: { in: IN_FLIGHT } },
             select: { id: true },
         });
         if (in_flight) return { detected: false };
@@ -178,6 +418,19 @@ export default class SolDepositPoller {
         const sweepable = balance - effective_reserve;
         await this.process_deposit(c, sweepable);
         return { detected: true };
+    }
+
+    /**
+     * Sweep reserve must be at least the rent-exempt minimum for a
+     * 0-byte system account, otherwise SystemProgram::transfer rejects
+     * with "account with insufficient funds for rent" — Solana doesn't
+     * allow a system account to exist below rent-exempt minimum.
+     */
+    private async get_effective_reserve(): Promise<number> {
+        return Math.max(
+            ENV.SERVER_DEPOSIT_SWEEP_RESERVE_LAMPORTS,
+            await this.get_rent_exempt_min(),
+        );
     }
 
     /**
@@ -210,59 +463,86 @@ export default class SolDepositPoller {
                 usdcMintedRaw: usdc_raw,
                 status: "DETECTED",
             },
-            select: { id: true },
         });
+        await this.run_deposit(row);
+    }
 
+    /**
+     * Runs the steps the row still needs. The caller must know that no
+     * earlier transaction for those steps can still land.
+     */
+    private async run_deposit(row: SolDeposit): Promise<void> {
         try {
-            const custodial_keypair = await this.load_custodial_keypair(c.userId);
             const admin = this.get_admin_keypair();
-
-            const {
-                signature: sweep_sig,
-                blockhash: sweep_blockhash,
-                lastValidBlockHeight: sweep_lvbh,
-            } = await this.sweep_sol(custodial_keypair, admin, lamports_to_sweep);
-            await prisma.solDeposit.update({
-                where: { id: row.id },
-                data: { status: "SWEEPING", sweepTxSig: sweep_sig },
-            });
-            await this.get_connection().confirmTransaction(
-                {
-                    signature: sweep_sig,
-                    blockhash: sweep_blockhash,
-                    lastValidBlockHeight: sweep_lvbh,
-                },
-                "confirmed",
-            );
-            await prisma.solDeposit.update({
-                where: { id: row.id },
-                data: { status: "SWEPT" },
-            });
-
-            const mint_sig = await this.mint_usdc(
-                admin,
-                new PublicKey(c.custodialPublicKey),
-                usdc_raw,
-            );
-            await prisma.solDeposit.update({
-                where: { id: row.id },
-                data: {
-                    status: "COMPLETED",
-                    mintTxSig: mint_sig,
-                    completedAt: new Date(),
-                },
-            });
+            if (row.status !== "SWEPT") row = await this.sweep_sol(row, admin);
+            row = await this.mint_usdc(row, admin);
             console.log(
-                `[sol-deposit-poller] credited user=${c.userId} sol=${lamports_to_sweep} usdc_raw=${usdc_raw} sweep=${sweep_sig.slice(0, 8)} mint=${mint_sig.slice(0, 8)}`,
+                `[sol-deposit-poller] credited user=${row.userId} sol=${row.solLamports} usdc_raw=${row.usdcMintedRaw} sweep=${row.sweepTxSig?.slice(0, 8)} mint=${row.mintTxSig?.slice(0, 8)}`,
             );
         } catch (err) {
-            const msg = (err as Error)?.message ?? String(err);
-            await prisma.solDeposit.update({
-                where: { id: row.id },
-                data: { status: "FAILED", error: msg.slice(0, 500) },
+            if (err instanceof DepositTakenError) throw err;
+            const error = ((err as Error)?.message ?? String(err)).slice(0, 500);
+            // Only a row with no saved sweep is safe to give up on. Any other
+            // row stays in flight and `resume_unfinished` settles it. `row`
+            // may be out of date here, so the database decides.
+            const { count } = await prisma.solDeposit.updateMany({
+                where: { id: row.id, status: "DETECTED", sweepTxSig: null },
+                data: { status: "FAILED", error },
             });
+            if (count === 0) {
+                await prisma.solDeposit.updateMany({
+                    where: { id: row.id, status: { in: IN_FLIGHT } },
+                    data: { error },
+                });
+            }
             throw err;
         }
+    }
+
+    /**
+     * Updates the row only if nobody changed it since we read it. This stops
+     * two server processes from both sending the same step.
+     */
+    private async move_row(row: SolDeposit, data: Partial<SolDeposit>): Promise<SolDeposit> {
+        const { count } = await prisma.solDeposit.updateMany({
+            where: {
+                id: row.id,
+                status: row.status,
+                sweepTxSig: row.sweepTxSig,
+                mintTxSig: row.mintTxSig,
+            },
+            data,
+        });
+        if (count !== 1) throw new DepositTakenError(`deposit ${row.id} was changed elsewhere`);
+        return { ...row, ...data };
+    }
+
+    /**
+     * Signs, saves the signature on the row, sends, then waits for
+     * confirmation. Saving comes first so a crash can never leave a sent
+     * transaction that we do not know about.
+     */
+    private async send_recorded(
+        row: SolDeposit,
+        tx: Transaction,
+        signers: [Keypair, ...Keypair[]],
+        // eslint-disable-next-line no-unused-vars
+        to_data: (signature: string) => Partial<SolDeposit>,
+    ): Promise<SolDeposit> {
+        const conn = this.get_connection();
+        const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
+        tx.recentBlockhash = blockhash;
+        tx.feePayer = signers[0].publicKey;
+        tx.sign(...signers);
+        const signature = bs58.encode(tx.signature!);
+        const saved = await this.move_row(row, to_data(signature));
+        await conn.sendRawTransaction(tx.serialize(), { preflightCommitment: "confirmed" });
+        const { value } = await conn.confirmTransaction(
+            { signature, blockhash, lastValidBlockHeight },
+            "confirmed",
+        );
+        if (value.err) throw new Error(`tx ${signature} failed: ${JSON.stringify(value.err)}`);
+        return saved;
     }
 
     /**
@@ -281,40 +561,30 @@ export default class SolDepositPoller {
      * tx fee (not the custodial wallet), so we can sweep the entire
      * balance above the configured reserve.
      */
-    private async sweep_sol(
-        custodial: Keypair,
-        admin: Keypair,
-        lamports: number,
-    ): Promise<{ signature: string; blockhash: string; lastValidBlockHeight: number }> {
-        const conn = this.get_connection();
+    private async sweep_sol(row: SolDeposit, admin: Keypair): Promise<SolDeposit> {
+        const custodial = await this.load_custodial_keypair(row.userId);
         const tx = new Transaction().add(
             SystemProgram.transfer({
                 fromPubkey: custodial.publicKey,
                 toPubkey: admin.publicKey,
-                lamports,
+                lamports: row.solLamports,
             }),
         );
-        const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
-        tx.recentBlockhash = blockhash;
-        tx.feePayer = admin.publicKey;
-        tx.sign(admin, custodial);
-        const signature = await conn.sendRawTransaction(tx.serialize(), {
-            preflightCommitment: "confirmed",
-        });
-        return { signature, blockhash, lastValidBlockHeight };
+        const sent = await this.send_recorded(row, tx, [admin, custodial], (sweepTxSig) => ({
+            status: "SWEEPING",
+            sweepTxSig,
+        }));
+        return this.move_row(sent, { status: "SWEPT" });
     }
 
     /**
-     * Mints `usdc_raw` micro-USDC to the user's associated token account
+     * Mints the row's micro-USDC to the user's associated token account
      * for the configured USDC mint. Creates the ATA in the same tx if
      * it doesn't exist yet. Admin is the mint authority (set during
      * initialize-config) AND the fee payer.
      */
-    private async mint_usdc(
-        admin: Keypair,
-        recipient: PublicKey,
-        usdc_raw: bigint,
-    ): Promise<string> {
+    private async mint_usdc(row: SolDeposit, admin: Keypair): Promise<SolDeposit> {
+        const recipient = new PublicKey(row.custodialPubkey);
         const conn = this.get_connection();
         const mint = new PublicKey(ENV.SERVER_USDC_MINT);
         const ata = getAssociatedTokenAddressSync(mint, recipient);
@@ -324,20 +594,10 @@ export default class SolDepositPoller {
         if (!ata_info) {
             tx.add(createAssociatedTokenAccountInstruction(admin.publicKey, ata, recipient, mint));
         }
-        tx.add(createMintToInstruction(mint, ata, admin.publicKey, usdc_raw));
+        tx.add(createMintToInstruction(mint, ata, admin.publicKey, row.usdcMintedRaw));
 
-        const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash("confirmed");
-        tx.recentBlockhash = blockhash;
-        tx.feePayer = admin.publicKey;
-        tx.sign(admin);
-        const sig = await conn.sendRawTransaction(tx.serialize(), {
-            preflightCommitment: "confirmed",
-        });
-        await conn.confirmTransaction(
-            { signature: sig, blockhash, lastValidBlockHeight },
-            "confirmed",
-        );
-        return sig;
+        const sent = await this.send_recorded(row, tx, [admin], (mintTxSig) => ({ mintTxSig }));
+        return this.move_row(sent, { status: "COMPLETED", completedAt: new Date(), error: null });
     }
 
     private async load_custodial_keypair(user_id: string): Promise<Keypair> {

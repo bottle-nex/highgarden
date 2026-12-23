@@ -25,7 +25,8 @@ model SolDeposit {
   mintTxSig       String?          @unique
 
   status          SolDepositStatus @default(DETECTED)
-  /// Last error message when status == FAILED. Truncated to 500 chars.
+  /// Last error message. Set on FAILED rows and on in-flight rows that
+  /// will be retried. Truncated to 500 chars.
   error           String?
 
   createdAt       DateTime         @default(now())
