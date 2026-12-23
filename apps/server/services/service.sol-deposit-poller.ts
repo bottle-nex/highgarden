@@ -58,8 +58,10 @@ const USDC_PER_CENT = BigInt(10_000);
  *   3. Mints USDC of equivalent value to the user's USDC ATA (creating
  *      the ATA if it doesn't exist). Admin keypair is the mint authority.
  *      Updates row to `COMPLETED`.
- *   4. On any failure, flips the row to `FAILED` with the error message
- *      truncated to 500 chars. Manual cleanup required by ops.
+ *   4. On an error before the sweep is signed, flips the row to `FAILED`:
+ *      nothing moved, so the SOL is picked up again as a new deposit. On a
+ *      later error the row stays in flight, because the transaction may
+ *      have landed. The error is saved and a later tick continues the row.
  *
  * Single-flight per tick — if the previous tick is still processing,
  * the new one returns immediately. In-flight rows per user (DETECTED /
@@ -67,9 +69,9 @@ const USDC_PER_CENT = BigInt(10_000);
  * the same user mid-processing; the next tick after completion picks up
  * any additional SOL.
  *
- * Restarts: each tick first finishes in-flight rows that nobody in this
+ * Restarts and errors: each tick first finishes in-flight rows that nobody in this
  * process is working on. Each signature is saved BEFORE its transaction is
- * sent, so after a crash we can ask the chain what happened. A sweep or
+ * sent, so afterwards we can ask the chain what happened. A sweep or
  * mint is only sent again once the old one can no longer land.
  */
 export default class SolDepositPoller {
@@ -172,7 +174,7 @@ export default class SolDepositPoller {
     }
 
     /**
-     * Continues deposits that a stopped server left in flight. Rows this
+     * Continues deposits that a restart or an error left in flight. Rows this
      * process is already working on (via `check_now`) are skipped.
      */
     private async resume_unfinished(): Promise<void> {
@@ -220,11 +222,25 @@ export default class SolDepositPoller {
                     status: "COMPLETED",
                     mintTxSig: mint.signature,
                     completedAt: new Date(),
+                    error: null,
                 });
                 return;
             }
         }
         if (row.status === "COMPLETED" || row.status === "FAILED") return;
+        if (row.status !== "SWEPT") {
+            // The sweep never happened. If the SOL is gone too, it can never
+            // succeed, and retrying forever would block new deposits.
+            const balance = await this.get_connection().getBalance(
+                new PublicKey(row.custodialPubkey),
+                "confirmed",
+            );
+            if (BigInt(balance) < row.solLamports + BigInt(await this.get_effective_reserve())) {
+                const reason = "sweep never landed and the wallet no longer holds the SOL";
+                await this.move_row(row, { status: "FAILED", error: reason });
+                throw new Error(reason);
+            }
+        }
         console.log(`[sol-deposit-poller] resuming deposit=${row.id} from ${row.status}`);
         await this.run_deposit(row);
     }
@@ -371,14 +387,7 @@ export default class SolDepositPoller {
 
     private async detect_deposit(c: Candidate): Promise<{ detected: boolean }> {
         const conn = this.get_connection();
-        // Sweep reserve must be at least the rent-exempt minimum for a
-        // 0-byte system account, otherwise SystemProgram::transfer rejects
-        // with "account with insufficient funds for rent" — Solana doesn't
-        // allow a system account to exist below rent-exempt minimum.
-        const effective_reserve = Math.max(
-            ENV.SERVER_DEPOSIT_SWEEP_RESERVE_LAMPORTS,
-            await this.get_rent_exempt_min(),
-        );
+        const effective_reserve = await this.get_effective_reserve();
         const balance = await conn.getBalance(new PublicKey(c.custodialPublicKey), "confirmed");
         if (balance <= effective_reserve + ENV.SERVER_DEPOSIT_MIN_LAMPORTS) {
             return { detected: false };
@@ -409,6 +418,19 @@ export default class SolDepositPoller {
         const sweepable = balance - effective_reserve;
         await this.process_deposit(c, sweepable);
         return { detected: true };
+    }
+
+    /**
+     * Sweep reserve must be at least the rent-exempt minimum for a
+     * 0-byte system account, otherwise SystemProgram::transfer rejects
+     * with "account with insufficient funds for rent" — Solana doesn't
+     * allow a system account to exist below rent-exempt minimum.
+     */
+    private async get_effective_reserve(): Promise<number> {
+        return Math.max(
+            ENV.SERVER_DEPOSIT_SWEEP_RESERVE_LAMPORTS,
+            await this.get_rent_exempt_min(),
+        );
     }
 
     /**
@@ -459,11 +481,20 @@ export default class SolDepositPoller {
             );
         } catch (err) {
             if (err instanceof DepositTakenError) throw err;
-            const msg = (err as Error)?.message ?? String(err);
-            await prisma.solDeposit.update({
-                where: { id: row.id },
-                data: { status: "FAILED", error: msg.slice(0, 500) },
+            const error = ((err as Error)?.message ?? String(err)).slice(0, 500);
+            // Only a row with no saved sweep is safe to give up on. Any other
+            // row stays in flight and `resume_unfinished` settles it. `row`
+            // may be out of date here, so the database decides.
+            const { count } = await prisma.solDeposit.updateMany({
+                where: { id: row.id, status: "DETECTED", sweepTxSig: null },
+                data: { status: "FAILED", error },
             });
+            if (count === 0) {
+                await prisma.solDeposit.updateMany({
+                    where: { id: row.id, status: { in: IN_FLIGHT } },
+                    data: { error },
+                });
+            }
             throw err;
         }
     }
@@ -566,7 +597,7 @@ export default class SolDepositPoller {
         tx.add(createMintToInstruction(mint, ata, admin.publicKey, row.usdcMintedRaw));
 
         const sent = await this.send_recorded(row, tx, [admin], (mintTxSig) => ({ mintTxSig }));
-        return this.move_row(sent, { status: "COMPLETED", completedAt: new Date() });
+        return this.move_row(sent, { status: "COMPLETED", completedAt: new Date(), error: null });
     }
 
     private async load_custodial_keypair(user_id: string): Promise<Keypair> {

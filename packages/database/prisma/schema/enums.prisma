@@ -77,7 +77,8 @@ enum InventoryReason {
 ///   SWEEPING   — sweep tx (custodial → admin) signed and saved, not confirmed
 ///   SWEPT      — sweep confirmed; USDC mint still pending (mintTxSig may be set)
 ///   COMPLETED  — USDC mint confirmed; user's ATA credited
-///   FAILED     — unrecoverable error mid-flow; operator cleanup needed
+///   FAILED     — gave up; see `error`. RPC errors after the sweep is signed do
+///                not end here, the row stays in flight and is retried
 enum SolDepositStatus {
   DETECTED
   SWEEPING

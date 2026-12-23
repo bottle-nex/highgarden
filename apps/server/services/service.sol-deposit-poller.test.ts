@@ -98,6 +98,8 @@ class FakeChain {
     first_block = 0;
     first_block_time = 0;
     rpc_down = false;
+    /** These methods throw once, like a short RPC outage. */
+    fail_once = new Set<string>();
     /** Runs just before a tx is accepted. Throw to simulate a crash. */
     // eslint-disable-next-line no-unused-vars
     before_send: (kind: "sweep" | "mint", sig: string) => void | Promise<void> = () => {};
@@ -105,6 +107,9 @@ class FakeChain {
     history: Array<{ address: string; signature: string; instruction: Row }> = [];
     sent = { sweep: 0, mint: 0 };
 
+    private maybe_fail(method: string) {
+        if (this.fail_once.delete(method)) throw new Error(`${method} timed out`);
+    }
     async getMinimumBalanceForRentExemption() {
         return RENT;
     }
@@ -112,9 +117,11 @@ class FakeChain {
         return this.balance;
     }
     async getAccountInfo() {
+        this.maybe_fail("getAccountInfo");
         return {};
     }
     async getLatestBlockhash() {
+        this.maybe_fail("getLatestBlockhash");
         return {
             blockhash: Keypair.generate().publicKey.toBase58(),
             lastValidBlockHeight: this.height + 150,
@@ -164,6 +171,7 @@ class FakeChain {
         return sig;
     }
     async confirmTransaction() {
+        this.maybe_fail("confirmTransaction");
         return { value: { err: null } };
     }
 }
@@ -345,4 +353,55 @@ test("a tick does not touch a deposit that check_now is still working on", async
     expect(rows).toHaveLength(1);
     expect(rows[0]!.status).toBe("COMPLETED");
     expect(chain.sent).toEqual({ sweep: 1, mint: 1 });
+});
+
+test("RPC error while waiting for the sweep: the user still gets USDC, one sweep", async () => {
+    chain.balance = RENT + LAMPORTS;
+    chain.fail_once.add("confirmTransaction");
+    await poller.tick();
+    expect(rows[0]!.status).toBe("SWEEPING");
+    expect(rows[0]!.error).toContain("timed out");
+    poller = boot();
+    await tick_until_expired();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: "COMPLETED", error: null });
+    expect(chain.sent).toEqual({ sweep: 1, mint: 1 });
+});
+
+test("RPC error while preparing the mint: it is minted later, without a restart", async () => {
+    chain.balance = RENT + LAMPORTS;
+    chain.fail_once.add("getAccountInfo");
+    await poller.tick();
+    expect(rows[0]!.status).toBe("SWEPT");
+    await tick_until_expired();
+    expect(rows[0]!.status).toBe("COMPLETED");
+    expect(chain.sent).toEqual({ sweep: 1, mint: 1 });
+});
+
+test("RPC error while waiting for the mint: the user is not paid twice", async () => {
+    rows.push(make_row({ status: "SWEPT", sweepTxSig: "s" }));
+    chain.fail_once.add("confirmTransaction");
+    await tick_until_expired();
+    expect(rows[0]!.status).toBe("SWEPT");
+    await tick_until_expired();
+    expect(rows[0]!.status).toBe("COMPLETED");
+    expect(chain.sent.mint).toBe(1);
+});
+
+test("an error before anything was sent is FAILED, the SOL is still in the wallet", async () => {
+    chain.balance = RENT + LAMPORTS;
+    chain.fail_once.add("getLatestBlockhash");
+    await poller.tick();
+    expect(rows[0]).toMatchObject({ status: "FAILED", sweepTxSig: null });
+    expect(chain.sent).toEqual({ sweep: 0, mint: 0 });
+});
+
+test("a sweep that never landed is FAILED when the SOL is gone, so the user is not blocked", async () => {
+    rows.push(make_row({ status: "SWEEPING", sweepTxSig: "lost-sig" }));
+    await tick_until_expired();
+    expect(rows[0]!.status).toBe("FAILED");
+    expect(chain.sent.sweep).toBe(0);
+    chain.balance = RENT + LAMPORTS;
+    await poller.tick();
+    expect(rows[1]!.status).toBe("COMPLETED");
 });
