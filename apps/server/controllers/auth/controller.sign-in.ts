@@ -2,17 +2,16 @@ import type { Request, Response } from "express";
 import { z } from "zod";
 import { prisma } from "@solmarket/database";
 import ResponseWriter from "../../services/service.response";
+import { verify_google_id_token } from "../../services/service.google-auth";
 import { signSessionJwt } from "../../services/service.jwt";
 import { ensure_user_has_keypair } from "../../services/service.keypair";
 
+// Only the Google-signed ID token is read. Anything else in the body (such as
+// `user.email`) is written by the caller and must never decide who signs in.
 const body_schema = z.object({
-    user: z.object({
-        email: z.email(),
-        name: z.string().nullish(),
-        image: z.string().nullish(),
-    }),
     account: z.object({
         provider: z.enum(["google"]),
+        id_token: z.string().min(1),
     }),
 });
 
@@ -22,16 +21,20 @@ export default class SignInController {
         if (!parsed.success) {
             return ResponseWriter.invalid_data(res, "Invalid sign-in payload");
         }
-        const { email, name, image } = parsed.data.user;
-        const normalizedEmail = email.toLowerCase();
 
         try {
+            const identity = await verify_google_id_token(parsed.data.account.id_token);
+            if (!identity) {
+                return ResponseWriter.not_authorized(res, "Google sign-in could not be verified");
+            }
+            const { email, name, image } = identity;
+
             const user = await prisma.user.upsert({
-                where: { email: normalizedEmail },
+                where: { email },
                 create: {
-                    email: normalizedEmail,
-                    name: name ?? null,
-                    image: image ?? null,
+                    email,
+                    name,
+                    image,
                     emailVerified: new Date(),
                 },
                 update: {

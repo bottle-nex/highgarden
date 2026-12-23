@@ -4,6 +4,12 @@ const env_schema = z.object({
     SERVER_REDIS_URL: z.string(),
     SERVER_PORT: z.coerce.number(),
     SERVER_AUTH_SECRET: z.string().min(32),
+    /**
+     * Same Google OAuth client id the web app uses (no SERVER_ prefix so both
+     * read one value). Used to check Google sign-in tokens. When unset, Google
+     * sign-in is refused and the rest of the server keeps working.
+     */
+    GOOGLE_CLIENT_ID: z.string().optional(),
     SERVER_RESEND_API_KEY: z.string(),
     SERVER_OTP_TTL_SECONDS: z.coerce.number().default(600),
     SERVER_OTP_COOLDOWN_SECONDS: z.coerce.number().default(60),
@@ -115,5 +121,8 @@ export default class EnvService {
             process.exit(1);
         }
         ENV = result.data;
+        if (!ENV.GOOGLE_CLIENT_ID) {
+            console.error("[env] GOOGLE_CLIENT_ID is not set: Google sign-in will be refused");
+        }
     }
 }
