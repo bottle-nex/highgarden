@@ -40,4 +40,9 @@ export const REDIS_CHANNELS = {
   // fans out to every connected socket as a typed ServerMessage so the
   // client can react (e.g. surface the Claim button) without polling.
   market_lifecycle: "solmarket:market:lifecycle",
+
+  // Limit-order changes, one message per change: {userId, ...OrderUpdatePayload}.
+  // Writer: server. Reader: server's WS layer, which sends each message only to
+  // sockets signed in as that user.
+  user_orders: "solmarket:user:orders",
 } as const;

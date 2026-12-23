@@ -11,6 +11,7 @@ import bs58 from "bs58";
 import { prisma } from "@solmarket/database";
 import { ENV } from "../config/config.env";
 import { decrypt_secret_key } from "./service.crypto";
+import OrderHoldsService from "./service.order-holds";
 
 export interface WithdrawInput {
     userId: string;
@@ -34,6 +35,7 @@ export type WithdrawErrorCode =
     | "USER_NO_WALLET"
     | "INVALID_DESTINATION"
     | "INSUFFICIENT_BALANCE"
+    | "FUNDS_HELD"
     | "AMOUNT_TOO_SMALL"
     | "AMOUNT_INVALID"
     | "SELF_TRANSFER"
@@ -51,9 +53,12 @@ export class WithdrawError extends Error {
 
 const USDC_DECIMALS = 6;
 const USDC_MULTIPLIER = 10n ** BigInt(USDC_DECIMALS);
+const RAW_PER_CENT = USDC_MULTIPLIER / 100n;
 const MIN_WITHDRAW_USDC = 1;
 
 export default class SolanaWithdrawService {
+    /** Must run inside the user's wallet lock: it checks the balance and the
+     *  open-order holds, then spends. */
     public async withdraw_usdc(input: WithdrawInput): Promise<WithdrawResult> {
         if (!Number.isFinite(input.uiAmount) || input.uiAmount <= 0) {
             throw new WithdrawError("AMOUNT_INVALID", "withdraw amount must be a positive number");
@@ -112,6 +117,13 @@ export default class SolanaWithdrawService {
         const transfer_raw = BigInt(Math.round(input.uiAmount * Number(USDC_MULTIPLIER)));
         if (transfer_raw > source_balance) {
             throw new WithdrawError("INSUFFICIENT_BALANCE", "amount exceeds your USDC balance");
+        }
+        const held_cents = await OrderHoldsService.held_usdc_cents(input.userId);
+        if (transfer_raw > source_balance - BigInt(held_cents) * RAW_PER_CENT) {
+            throw new WithdrawError(
+                "FUNDS_HELD",
+                `$${(held_cents / 100).toFixed(2)} of your balance is held by open orders. Withdraw less, or cancel an order to free it.`,
+            );
         }
 
         // Destination's USDC ATA may not exist yet (most common case for

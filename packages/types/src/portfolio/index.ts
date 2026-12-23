@@ -11,6 +11,8 @@ export interface PositionDTO {
   endAt: string;
   outcome: Outcome;
   shares: number;
+  /** Part of `shares` that is held by waiting SELL orders. */
+  heldShares: number;
   avgCostCents: number;
   currentPriceCents: number | null;
   tradedUsd: number;

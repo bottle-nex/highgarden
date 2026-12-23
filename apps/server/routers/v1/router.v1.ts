@@ -5,6 +5,7 @@ import admin_router from "../admin/router.admin";
 import markets_router from "../markets/router.markets";
 import comments_router from "../comments/router.comments";
 import bookmarks_router from "../bookmarks/router.bookmarks";
+import orders_router from "../orders/router.orders";
 import { rate_limiters } from "../../middleware/middleware.rate-limit";
 
 const v1_router: Router = Router();
@@ -25,5 +26,6 @@ v1_router.use("/admin", admin_router);
 v1_router.use("/markets", markets_router);
 v1_router.use("/comments", comments_router);
 v1_router.use("/bookmarks", bookmarks_router);
+v1_router.use("/orders", orders_router);
 
 export default v1_router;

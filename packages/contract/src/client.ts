@@ -5,6 +5,7 @@ import {
   Keypair,
   PublicKey,
   SystemProgram,
+  SYSVAR_CLOCK_PUBKEY,
   SYSVAR_INSTRUCTIONS_PUBKEY,
   SYSVAR_RENT_PUBKEY,
   Transaction,
@@ -190,6 +191,39 @@ export class SolmarketClient {
     const [pda] = this.deriveNoncePda(nonce);
     const data = await this.fetch_account_data(pda, "UsedNonce");
     return decode_used_nonce_account(data);
+  }
+
+  /**
+   * Tells whether the quote with this nonce was used on-chain. Reads the
+   * nonce account and the chain clock in one call, so both come from the same
+   * slot. That makes "expired" a proof: the program rejects a quote once the
+   * clock reaches its expiry, so no nonce account by then means it can never
+   * be used.
+   */
+  public async fetchQuoteOutcome(
+    nonce: Buffer,
+    expires_at_unix: number,
+  ): Promise<"used" | "expired" | "undecided"> {
+    const [pda] = this.deriveNoncePda(nonce);
+    const [nonce_info, clock_info] = await this.connection.getMultipleAccountsInfo(
+      [pda, SYSVAR_CLOCK_PUBKEY],
+      this.commitment,
+    );
+    if (nonce_info) return "used";
+    if (!clock_info) return "undecided";
+    // Clock layout: slot, epoch_start_timestamp, epoch, leader_schedule_epoch
+    // (8 bytes each), then unix_timestamp as i64.
+    const chain_now = Number(Buffer.from(clock_info.data).readBigInt64LE(32));
+    return chain_now >= expires_at_unix ? "expired" : "undecided";
+  }
+
+  /** Signature of the tx that used this nonce, or null if not found. */
+  public async findNonceSignature(nonce: Buffer): Promise<TransactionSignature | null> {
+    const [pda] = this.deriveNoncePda(nonce);
+    const rows = await this.connection.getSignaturesForAddress(pda, { limit: 20 }, "confirmed");
+    const landed = rows.filter((r) => r.err === null);
+    // Oldest success = the place_order. A newer one would be the rent reclaim.
+    return landed[landed.length - 1]?.signature ?? null;
   }
 
   private async fetch_account_data(pubkey: PublicKey, label: string): Promise<Buffer> {
@@ -444,10 +478,15 @@ export class SolmarketClient {
     const sig = await this.connection.sendRawTransaction(tx.serialize(), {
       preflightCommitment: this.commitment,
     });
-    await this.connection.confirmTransaction(
+    const confirmation = await this.connection.confirmTransaction(
       { signature: sig, blockhash, lastValidBlockHeight },
       this.commitment,
     );
+    // confirmTransaction resolves (does not throw) for a tx that landed but
+    // failed. Without this check a failed trade would be recorded as done.
+    if (confirmation.value.err) {
+      throw new Error(`transaction ${sig} failed: ${JSON.stringify(confirmation.value.err)}`);
+    }
     return sig;
   }
 }

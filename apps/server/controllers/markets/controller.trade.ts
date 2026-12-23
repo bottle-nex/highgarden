@@ -77,14 +77,19 @@ export default class TradeController {
         res: Response,
     ): Promise<void> {
         try {
-            const result = await TradeController.orchestrator.execute_no_hedge({
-                userId: user_id,
-                marketDbId: market_id,
-                side: body.side,
-                outcome: body.outcome,
-                sizeShares: body.size,
-                requestId: body.requestId,
-            });
+            const result = await TradeController.orchestrator.run_locked(
+                services.user_lock,
+                user_id,
+                () =>
+                    TradeController.orchestrator.execute_no_hedge({
+                        userId: user_id,
+                        marketDbId: market_id,
+                        side: body.side,
+                        outcome: body.outcome,
+                        sizeShares: body.size,
+                        requestId: body.requestId,
+                    }),
+            );
             res.status(200).json(TradeController.build_success_body(result));
         } catch (err) {
             if (err instanceof TradeError) {
@@ -131,14 +136,19 @@ export default class TradeController {
         res: Response,
     ): Promise<void> {
         try {
-            const result = await TradeController.orchestrator.execute({
-                userId: user_id,
-                marketDbId: market_id,
-                side: body.side,
-                outcome: body.outcome,
-                sizeShares: body.size,
-                requestId: request_id,
-            });
+            const result = await TradeController.orchestrator.run_locked(
+                services.user_lock,
+                user_id,
+                () =>
+                    TradeController.orchestrator.execute({
+                        userId: user_id,
+                        marketDbId: market_id,
+                        side: body.side,
+                        outcome: body.outcome,
+                        sizeShares: body.size,
+                        requestId: request_id,
+                    }),
+            );
             const response_body = TradeController.build_success_body(result);
             await services.trade_idempotency.complete(request_id, {
                 status: 200,

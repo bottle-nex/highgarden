@@ -24,7 +24,8 @@ export type TradeErrorCode =
     | "MARKET_NOT_ACCEPTING_ORDERS"
     | "BELOW_HEDGE_MIN_NOTIONAL"
     | "EXPOSURE_LIMIT"
-    | "USER_NO_WALLET";
+    | "USER_NO_WALLET"
+    | "WALLET_BUSY";
 
 export class TradeError extends Error {
     public readonly code: TradeErrorCode;

@@ -8,6 +8,7 @@ import {
 } from "@solmarket/types";
 import { services } from "../index";
 import SpreadService from "./service.spread";
+import OrderHoldsService from "./service.order-holds";
 
 const FILL_HISTORY_LIMIT = 100;
 
@@ -49,6 +50,7 @@ export default class PortfolioService {
         // resolved market, and authoritative because we write the row
         // synchronously inside the claim service after the on-chain tx.
         const claimed = await PortfolioService.fetch_claimed_keys(user_id);
+        const held = await OrderHoldsService.held_shares_by_position(user_id);
 
         const ranked: { dto: PositionDTO; last_fill_at: number }[] = [];
         for (const [, market_fills] of grouped) {
@@ -68,13 +70,25 @@ export default class PortfolioService {
 
             if (yes_agg.shares > 0 && !yes_claimed) {
                 ranked.push({
-                    dto: PortfolioService.build_position(first, "YES", yes_agg, yes_price),
+                    dto: PortfolioService.build_position(
+                        first,
+                        "YES",
+                        yes_agg,
+                        yes_price,
+                        held.get(`${first.marketId}:YES`) ?? 0,
+                    ),
                     last_fill_at: PortfolioService.last_fill_at(market_fills, "YES"),
                 });
             }
             if (no_agg.shares > 0 && !no_claimed) {
                 ranked.push({
-                    dto: PortfolioService.build_position(first, "NO", no_agg, no_price),
+                    dto: PortfolioService.build_position(
+                        first,
+                        "NO",
+                        no_agg,
+                        no_price,
+                        held.get(`${first.marketId}:NO`) ?? 0,
+                    ),
                     last_fill_at: PortfolioService.last_fill_at(market_fills, "NO"),
                 });
             }
@@ -184,6 +198,7 @@ export default class PortfolioService {
         outcome: "YES" | "NO",
         agg: OutcomeAggregate,
         current_cents: number | null,
+        held_shares: number,
     ): PositionDTO {
         const m = sample.market;
         const status = PortfolioService.position_status(m.status, m.winningOutcome, outcome);
@@ -208,6 +223,7 @@ export default class PortfolioService {
             endAt: m.endAt.toISOString(),
             outcome: outcome as Outcome,
             shares: agg.shares,
+            heldShares: held_shares,
             avgCostCents: agg.avgCostCents,
             currentPriceCents: current_cents,
             tradedUsd: +traded_usd.toFixed(2),

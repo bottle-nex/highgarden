@@ -22,7 +22,9 @@ export default function PortfolioCard(): JSX.Element {
     const wallet = useWalletBalance({ enabled: true });
     const positions = usePositionsStore(selectAllPositions);
 
-    const cash_usd = wallet.data?.usdcBalance.uiAmount ?? 0;
+    // Available = what can be spent or withdrawn now. Held = reserved by open orders.
+    const cash_usd = wallet.data?.availableUsd ?? wallet.data?.usdcBalance.uiAmount ?? 0;
+    const held_usd = wallet.data?.heldUsd ?? 0;
     const positions_usd = positions.reduce((sum, p) => sum + p.valueUsd, 0);
     const total_usd = cash_usd + positions_usd;
 
@@ -56,7 +58,9 @@ export default function PortfolioCard(): JSX.Element {
                 </button>
             </div>
             <p className="mt-1.5 text-xs text-white/45 tabular-nums">
-                {hidden ? '••••' : `${usd_fmt.format(positions_usd)} in open positions`}
+                {hidden
+                    ? '••••'
+                    : `${usd_fmt.format(positions_usd)} in open positions · ${usd_fmt.format(held_usd)} held by orders`}
             </p>
             <div className="w-full grid gap-x-2.5 mt-6 grid-cols-2">
                 <Button

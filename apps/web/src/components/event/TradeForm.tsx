@@ -89,7 +89,14 @@ export default function TradeForm({ market }: Props): JSX.Element {
     const no_price = tab === 'BUY' ? no_depth?.asks[0]?.price : no_depth?.bids[0]?.price;
     const active_price = selectedOutcome === Outcome.YES ? yes_price : no_price;
 
-    const owned_shares = usePositionsStore(selectShares(market.id, selectedOutcome));
+    // Shares that a waiting limit SELL is holding cannot be sold here too.
+    const total_owned_shares = usePositionsStore(selectShares(market.id, selectedOutcome));
+    const held_shares = usePositionsStore(
+        (s) =>
+            s.positions.find((p) => p.marketId === market.id && p.outcome === selectedOutcome)
+                ?.heldShares ?? 0,
+    );
+    const owned_shares = Math.max(0, total_owned_shares - held_shares);
     const apply_fill = usePositionsStore((s) => s.applyFill);
 
     const max_amount_for_mode = (mode: InputMode, price: number): number => {

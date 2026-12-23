@@ -3,6 +3,7 @@ import { REDIS_CHANNELS } from "@solmarket/polymarket-contracts";
 import type MirrorControlPublisher from "../services/service.mirror-control";
 import type BookCache from "./../services/service.book-cache";
 import type { MarketLifecycleEvent } from "../services/service.market-lifecycle";
+import type { UserOrderEvent } from "../services/service.limit-orders";
 
 export default class RedisSubscriber {
     private sub: Redis;
@@ -20,6 +21,8 @@ export default class RedisSubscriber {
     private on_message: (token_id: string, data: string) => void;
     // eslint-disable-next-line no-unused-vars
     private on_lifecycle: (event: MarketLifecycleEvent) => void;
+    // eslint-disable-next-line no-unused-vars
+    private on_user_order: (event: UserOrderEvent) => void;
     private mirror_control: MirrorControlPublisher;
     private book_cache: BookCache;
 
@@ -31,9 +34,12 @@ export default class RedisSubscriber {
         book_cache: BookCache,
         // eslint-disable-next-line no-unused-vars
         on_lifecycle: (event: MarketLifecycleEvent) => void,
+        // eslint-disable-next-line no-unused-vars
+        on_user_order: (event: UserOrderEvent) => void,
     ) {
         this.on_message = on_message;
         this.on_lifecycle = on_lifecycle;
+        this.on_user_order = on_user_order;
         this.mirror_control = mirror_control;
         this.book_cache = book_cache;
         this.sub = new Redis(redis_url);
@@ -43,9 +49,17 @@ export default class RedisSubscriber {
                 this.dispatch_lifecycle(data);
                 return;
             }
+            if (channel === REDIS_CHANNELS.user_orders) {
+                this.dispatch_user_order(data);
+                return;
+            }
             const token_id = this.channel_to_token.get(channel);
             if (!token_id) return;
             this.on_message(token_id, data);
+        });
+
+        this.sub.subscribe(REDIS_CHANNELS.user_orders).catch((err) => {
+            console.error("[ws:server] user orders subscribe failed", err);
         });
 
         // Permanent subscription to the lifecycle channel — it's a single
@@ -57,6 +71,14 @@ export default class RedisSubscriber {
         });
 
         this.sweeper = setInterval(() => this.sweep_http(), this.sweep_interval_ms);
+    }
+
+    private dispatch_user_order(data: string): void {
+        try {
+            this.on_user_order(JSON.parse(data) as UserOrderEvent);
+        } catch (err) {
+            console.warn("[ws:server] bad user order payload", err);
+        }
     }
 
     private dispatch_lifecycle(data: string): void {

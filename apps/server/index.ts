@@ -105,6 +105,9 @@ void (async () => {
             services.mirror_control,
             services.book_cache,
         );
+        // After hydrate() (which clears old price feeds) and the socket
+        // server (which owns the shared feed subscriptions).
+        services.limit_orders.start(socket_server.subscriber);
         autoLister.start();
         is_ready = true;
         ready_resolve();

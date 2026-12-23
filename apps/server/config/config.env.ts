@@ -61,6 +61,16 @@ const env_schema = z.object({
         .default("false")
         .transform((s) => s === "true"),
 
+    /**
+     * Kill switch for limit orders. When "false" no new orders are accepted
+     * and waiting ones do not fill, but users can still cancel, and orders
+     * still close when their time or market ends.
+     */
+    SERVER_LIMIT_ORDERS_ENABLED: z
+        .enum(["true", "false"])
+        .default("true")
+        .transform((s) => s === "true"),
+
     // SOL → USDC deposit polling (see SolDepositPoller).
     /**
      * How often the poller scans every user's custodial wallet for new

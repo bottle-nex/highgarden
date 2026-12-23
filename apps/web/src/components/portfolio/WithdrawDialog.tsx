@@ -74,7 +74,8 @@ export default function WithdrawDialog({ onClose }: WithdrawDialogProps): JSX.El
     const [last_destination_sent, set_last_destination_sent] = useState<string | null>(null);
 
     const network_label = wallet.data?.network ?? 'Solana';
-    const balance = wallet.data?.usdcBalance.uiAmount ?? 0;
+    // Only the available part can be withdrawn; held money is locked by open orders.
+    const balance = wallet.data?.availableUsd ?? wallet.data?.usdcBalance.uiAmount ?? 0;
     const balance_text = usd_fmt.format(balance);
     const custodial_pk = wallet.data?.publicKey ?? '';
 

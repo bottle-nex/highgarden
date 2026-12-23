@@ -6,6 +6,7 @@ import type { Outcome, Side } from "@solmarket/database";
 import { ENV } from "../config/config.env";
 import { GammaClient } from "../polymarket/gamma";
 import BalanceMonitorService from "./service.balance-monitor";
+import OrderHoldsService from "./service.order-holds";
 import { TradeError, type TradeErrorCode } from "./service.trade-errors";
 
 const STATUS_TTL_MS = 30_000;
@@ -90,6 +91,7 @@ export default class PreTradeValidator {
         side: Side;
         outcome: Outcome;
         sizeShares: number;
+        marketDbId: string;
         marketPda: string;
         polymarketMarketId: string;
         tokenId: string;
@@ -101,6 +103,12 @@ export default class PreTradeValidator {
          *  funder balance) that don't apply when we're not placing a
          *  Polymarket order. Defaults to "hedge". */
         mode?: "hedge" | "no-hedge";
+        /** Exact BUY price when it is already known (limit fills). Skips
+         *  the top-of-book estimate and its safety buffer. */
+        buyPriceCents?: number;
+        /** The limit order being filled. Its own hold must not count
+         *  against it. */
+        ownOrderId?: string;
     }): Promise<void> {
         const reference_cents = this.reference_price_cents(
             args.polymarketSide,
@@ -138,16 +146,42 @@ export default class PreTradeValidator {
         }
     }
 
+    /**
+     * Can the user afford this at exactly `priceCents`, after the money and
+     * shares held by their other waiting orders? Used when a limit order is
+     * placed and by the legacy place-order endpoint. Call it inside the
+     * user's wallet lock, otherwise the answer can be out of date.
+     */
+    public async assert_affordable(args: {
+        userId: string;
+        side: Side;
+        outcome: Outcome;
+        sizeShares: number;
+        priceCents: number;
+        marketDbId: string;
+        marketPda: string;
+    }): Promise<void> {
+        await this.assert_user_can_trade({
+            ...args,
+            buyPriceCents: args.priceCents,
+            polymarketSide: args.side,
+            topAskCents: null,
+            topBidCents: null,
+        });
+    }
+
     private async assert_user_can_trade(args: {
         userId: string;
         side: Side;
         outcome: Outcome;
         sizeShares: number;
+        marketDbId: string;
         marketPda: string;
-        tokenId: string;
         polymarketSide: Side;
         topAskCents: number | null;
         topBidCents: number | null;
+        buyPriceCents?: number;
+        ownOrderId?: string;
     }): Promise<void> {
         const user_pubkey = await this.load_user_pubkey(args.userId);
         if (args.side === "BUY") {
@@ -160,19 +194,30 @@ export default class PreTradeValidator {
     private async assert_buy_funds(
         user_pubkey: PublicKey,
         args: {
+            userId: string;
             sizeShares: number;
             polymarketSide: Side;
             topAskCents: number | null;
             topBidCents: number | null;
+            buyPriceCents?: number;
+            ownOrderId?: string;
         },
     ): Promise<void> {
-        const cap_cents = this.buy_price_cap_cents(
-            args.polymarketSide,
-            args.topAskCents,
-            args.topBidCents,
-        );
+        const cap_cents =
+            args.buyPriceCents ??
+            this.buy_price_cap_cents(args.polymarketSide, args.topAskCents, args.topBidCents);
         const required = BigInt(args.sizeShares) * BigInt(cap_cents) * USDC_PER_CENT;
         const balance = await this.fetch_user_usdc_lamports(user_pubkey);
+        const held_cents = await OrderHoldsService.held_usdc_cents(args.userId, args.ownOrderId);
+        const held = BigInt(held_cents) * USDC_PER_CENT;
+        if (held > 0n && balance >= required && balance - held < required) {
+            const available = balance > held ? balance - held : 0n;
+            throw new TradeError(
+                "INSUFFICIENT_USDC",
+                402,
+                `You have ${micro_to_usd(available)} available, and this needs ${micro_to_usd(required)}. Another ${micro_to_usd(held)} is held by your open orders. Cancel one to free it.`,
+            );
+        }
         if (balance < required) {
             throw new TradeError(
                 "INSUFFICIENT_USDC",
@@ -184,9 +229,33 @@ export default class PreTradeValidator {
 
     private async assert_sell_shares(
         user_pubkey: PublicKey,
-        args: { marketPda: string; outcome: Outcome; sizeShares: number },
+        args: {
+            userId: string;
+            marketDbId: string;
+            marketPda: string;
+            outcome: Outcome;
+            sizeShares: number;
+            ownOrderId?: string;
+        },
     ): Promise<void> {
         const shares = await this.fetch_user_shares(user_pubkey, args.marketPda, args.outcome);
+        const held = BigInt(
+            await OrderHoldsService.held_shares({
+                userId: args.userId,
+                marketId: args.marketDbId,
+                outcome: args.outcome,
+                excludeOrderId: args.ownOrderId,
+            }),
+        );
+        const wanted = BigInt(args.sizeShares);
+        if (held > 0n && shares >= wanted && shares - held < wanted) {
+            const available = shares > held ? shares - held : 0n;
+            throw new TradeError(
+                "INSUFFICIENT_SHARES",
+                409,
+                `You have ${available} ${args.outcome} shares available. Another ${held} are held by your open orders. Cancel one to free them.`,
+            );
+        }
         if (shares < BigInt(args.sizeShares)) {
             throw new TradeError(
                 "INSUFFICIENT_SHARES",
