@@ -151,7 +151,7 @@ user_router.get("/me/deposits", rl.read, requireAuth, async (req, res) => {
  * the recipient's USDC ATA — the user only sees USDC debit from their
  * custodial balance.
  */
-user_router.post("/me/withdraw", rl.withdraw, requireAuth, async (req, res) => {
+user_router.post("/me/withdraw", requireAuth, rl.withdraw, async (req, res) => {
     const body = req.body as { destination?: unknown; uiAmount?: unknown };
     const destination = typeof body.destination === "string" ? body.destination.trim() : "";
     const ui_amount = typeof body.uiAmount === "number" ? body.uiAmount : NaN;
@@ -183,7 +183,7 @@ user_router.post("/me/withdraw", rl.withdraw, requireAuth, async (req, res) => {
  * Idempotent: if a deposit is already in flight for this user, the
  * poller's in-flight check makes this a no-op.
  */
-user_router.post("/me/check-deposits", rl.mutate, requireAuth, async (req, res) => {
+user_router.post("/me/check-deposits", requireAuth, rl.mutate, async (req, res) => {
     try {
         const result = await services.sol_deposit_poller.check_now(req.user!.id);
         return ResponseWriter.success(

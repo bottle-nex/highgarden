@@ -10,7 +10,7 @@ const bookmarks_router: Router = Router();
 
 bookmarks_router.get("/", rl.read, requireAuth, ListBookmarksController.process);
 bookmarks_router.get("/ids", rl.read, requireAuth, ListBookmarkIdsController.process);
-bookmarks_router.post("/:id", rl.mutate, requireAuth, AddBookmarkController.process);
-bookmarks_router.delete("/:id", rl.mutate, requireAuth, RemoveBookmarkController.process);
+bookmarks_router.post("/:id", requireAuth, rl.mutate, AddBookmarkController.process);
+bookmarks_router.delete("/:id", requireAuth, rl.mutate, RemoveBookmarkController.process);
 
 export default bookmarks_router;
