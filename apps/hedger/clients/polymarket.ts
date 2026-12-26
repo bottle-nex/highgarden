@@ -37,7 +37,5 @@ export type {
     BookTop,
     GammaResolution,
     OrderSide,
-    PlaceMarketOrderInput,
-    PlaceMarketOrderResult,
     RedeemOutcome,
 } from "@solmarket/polymarket-client";

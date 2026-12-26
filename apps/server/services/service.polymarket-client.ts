@@ -6,10 +6,8 @@ import { ENV } from "../config/config.env";
  * {@link PolymarketClient} from `@solmarket/polymarket-client` that reads
  * the server's `SERVER_POLYMARKET_*` env namespace.
  *
- * The trade orchestrator uses this to place hedge orders synchronously
- * before committing on Solana. Behaviour is identical to apps/hedger's
- * client (same shared package), differing only in which env vars are
- * consumed and which logger is bound.
+ * The trade engine uses this to place hedge orders. Only the server places
+ * orders. The hedger uses the same package for market data and redeeming.
  */
 export default class ServerPolymarketClientFactory {
     private static cached: PolymarketClient | null = null;

@@ -41,6 +41,14 @@ model Market {
   listing           Listing?
   bookmarks         Bookmark[]
   platformInventory PlatformInventory[]
+  trades            Trade[]
+  polymarketOrders  PolymarketOrder[]
+  hedgeBaseline     HedgeBaseline?
+
+  /// Per-market hedging switch. Only used when SERVER_HEDGING_ENABLED is also
+  /// true. Change it with `bun run hedging` in apps/server, which first checks
+  /// that the market is safe to hedge.
+  hedgingEnabled Boolean @default(false)
 
   @@unique([id, polyMarketId])
   @@unique([id, solanaMarketPda])
@@ -104,19 +112,21 @@ model Comment {
 }
 
 model Quote {
-  nonce          String    @id
-  marketId       String
-  market         Market    @relation(fields: [marketId], references: [id])
-  side           Side
-  outcome        Outcome
-  price          Int
-  size           Int
-  expiresAt      DateTime
-  signature      String
-  consumed       Boolean   @default(false)
-  /** When the on-chain UsedNonce PDA was closed by the sweeper. Null until close lands. */
-  nonceClosedAt  DateTime?
-  createdAt      DateTime  @default(now())
+  nonce         String    @id
+  marketId      String
+  market        Market    @relation(fields: [marketId], references: [id])
+  side          Side
+  outcome       Outcome
+  price         Int
+  size          Int
+  expiresAt     DateTime
+  signature     String
+  consumed      Boolean   @default(false)
+  /**
+   * When the on-chain UsedNonce PDA was closed by the sweeper. Null until close lands.
+   */
+  nonceClosedAt DateTime?
+  createdAt     DateTime  @default(now())
 
   fill Fill?
 
@@ -150,6 +160,7 @@ model Fill {
   createdAt DateTime @default(now())
 
   hedge Hedge?
+  trade Trade?
 }
 
 /// Records a successful `claim` instruction. The on-chain claim zeroes the
@@ -221,32 +232,40 @@ model TreasuryBalance {
 /**
  * Tracks Polymarket positions the platform holds without a corresponding
  * user Fill — typically because the Solana place_order leg permanently
- * failed *after* the Polymarket leg already filled. The orchestrator nets
- * these against opposite-direction user trades when possible; the
- * liquidator sweeps anything older than the configured stale window.
+ * failed *after* the Polymarket leg already filled. Later trades
+ * reserve and use these shares first, and the server sells old ones.
+ * Free shares = shares - reservedShares - usedShares.
  */
 model PlatformInventory {
-  id                 String          @id @default(cuid())
-  marketId           String
-  market             Market          @relation(fields: [marketId], references: [id])
-  polymarketOrderId  String          @unique
-  polymarketTokenId  String
+  id                String             @id @default(cuid())
+  marketId          String
+  market            Market             @relation(fields: [marketId], references: [id])
+  polymarketOrderId String             @unique
+  polymarketTokenId String
   // The position the platform now holds, awaiting netting or liquidation.
   // Side from our trade-direction POV: BUY = we own these shares (long the outcome),
   // SELL = we sold (short the outcome).
-  side               Side
-  outcome            Outcome
-  shares             Int
-  avgPriceCents      Int
-  reason             InventoryReason
+  side              Side
+  outcome           Outcome
+  shares            Int
+  /// Shares held for a trade or a sale that has not finished yet.
+  reservedShares    Int                @default(0)
+  /// Shares already given to a user or sold. Free = shares - reserved - used.
+  usedShares        Int                @default(0)
+  avgPriceCents     Int
+  reason            InventoryReason
   // Lifecycle timestamps.
-  createdAt          DateTime        @default(now())
-  nettedAt           DateTime?
-  /** Fill.id of the user trade that consumed this inventory (1:1 link via Fill.nettedFromInventoryId). */
-  nettedFromFill     Fill?
-  liquidatedAt       DateTime?
-  liquidateOrderId   String?
-  notes              String?
+  createdAt         DateTime           @default(now())
+  nettedAt          DateTime?
+  /**
+   * Fill.id of the user trade that consumed this inventory (1:1 link via Fill.nettedFromInventoryId).
+   */
+  nettedFromFill    Fill?
+  liquidatedAt      DateTime?
+  liquidateOrderId  String?
+  notes             String?
+  reservations      SpareReservation[]
+  saleOrders        PolymarketOrder[]
 
   @@index([marketId, nettedAt, liquidatedAt])
   @@index([createdAt])

@@ -10,6 +10,7 @@ model User {
   custodialSecretEncrypted String?
 
   fills     Fill[]
+  trades    Trade[]
   claims    Claim[]
   deposits  SolDeposit[]
   comments  Comment[]

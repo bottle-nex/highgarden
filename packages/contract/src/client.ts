@@ -49,6 +49,7 @@ import type {
   InitializeConfigParams,
   MarketAccount,
   PlaceOrderParams,
+  PreparedTransaction,
   QuoteInput,
   ResolveMarketParams,
   UsedNonceAccount,
@@ -249,7 +250,11 @@ export class SolmarketClient {
     return { signature, marketPda: market_pda, polymarketMarketIdHash: id_hash };
   }
 
-  public async placeOrder(params: PlaceOrderParams): Promise<TransactionSignature> {
+  /**
+   * Builds and signs a place_order transaction without sending it, so the
+   * caller can save the signature first.
+   */
+  public async preparePlaceOrder(params: PlaceOrderParams): Promise<PreparedTransaction> {
     const [user_position_pda] = this.derivePositionPda(params.user, params.quote.market);
     const [used_nonce_pda] = this.deriveNoncePda(params.quote.nonce);
     const ix = new TransactionInstruction({
@@ -271,7 +276,7 @@ export class SolmarketClient {
       data: Buffer.concat([ix_disc("place_order"), encode_place_order_args(params.quote)]),
     });
     const tx = new Transaction().add(params.ed25519Ix, ix);
-    return this.send_with_fee_payer(tx, params.feePayer, [params.feePayer, params.userKeypair]);
+    return this.sign_with_fee_payer(tx, params.feePayer, [params.feePayer, params.userKeypair]);
   }
 
   public async claim(params: ClaimParams): Promise<TransactionSignature> {
@@ -423,32 +428,62 @@ export class SolmarketClient {
     return this.send_with_fee_payer(tx, fee_payer, signers);
   }
 
-  /**
-   * Standard send-and-confirm: pulls a fresh blockhash, sets fee_payer,
-   * signs with the given keypairs (deduplicated by pubkey), serializes,
-   * and confirms. Returns the tx signature on success, otherwise lets
-   * the underlying RPC error bubble up to the caller.
-   */
-  private async send_with_fee_payer(
+  /** Pulls a fresh blockhash and signs. Sends nothing. */
+  private async sign_with_fee_payer(
     tx: Transaction,
     fee_payer: Keypair,
     signers: Keypair[],
-  ): Promise<TransactionSignature> {
+  ): Promise<PreparedTransaction> {
     const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash(
       this.commitment,
     );
     tx.recentBlockhash = blockhash;
     tx.feePayer = fee_payer.publicKey;
-    const dedup = dedupe_signers(signers);
-    tx.sign(...dedup);
-    const sig = await this.connection.sendRawTransaction(tx.serialize(), {
+    tx.sign(...dedupe_signers(signers));
+    if (!tx.signature) throw new Error("transaction has no signature after signing");
+    return {
+      signatureBytes: tx.signature,
+      rawTransaction: tx.serialize(),
+      blockhash,
+      lastValidBlockHeight,
+    };
+  }
+
+  /**
+   * Sends a signed transaction and waits for it. Throws
+   * {@link TransactionFailedError} when it landed but the program refused it:
+   * `confirmTransaction` reports that in its result instead of throwing.
+   */
+  public async sendAndConfirm(prepared: PreparedTransaction): Promise<TransactionSignature> {
+    const signature = await this.connection.sendRawTransaction(prepared.rawTransaction, {
       preflightCommitment: this.commitment,
     });
-    await this.connection.confirmTransaction(
-      { signature: sig, blockhash, lastValidBlockHeight },
+    const { blockhash, lastValidBlockHeight } = prepared;
+    const confirmed = await this.connection.confirmTransaction(
+      { signature, blockhash, lastValidBlockHeight },
       this.commitment,
     );
-    return sig;
+    if (confirmed.value.err) throw new TransactionFailedError(signature, confirmed.value.err);
+    return signature;
+  }
+
+  private async send_with_fee_payer(
+    tx: Transaction,
+    fee_payer: Keypair,
+    signers: Keypair[],
+  ): Promise<TransactionSignature> {
+    return this.sendAndConfirm(await this.sign_with_fee_payer(tx, fee_payer, signers));
+  }
+}
+
+/** The transaction is on chain, but the program refused it. */
+export class TransactionFailedError extends Error {
+  public readonly signature: string;
+
+  constructor(signature: string, err: unknown) {
+    super(`transaction ${signature} failed on chain: ${JSON.stringify(err)}`);
+    this.name = "TransactionFailedError";
+    this.signature = signature;
   }
 }
 

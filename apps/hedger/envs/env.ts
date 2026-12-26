@@ -25,7 +25,6 @@ const schema = z.object({
     HEDGER_SOLANA_RPC_WS_URL: z.string().url(),
     HEDGER_SOLANA_PROGRAM_ID: z.string(),
     HEDGER_SOLANA_COMMITMENT: z.enum(["processed", "confirmed", "finalized"]).default("confirmed"),
-    HEDGER_SOLANA_ADMIN_KEYPAIR: z.string().optional(),
     HEDGER_SOLANA_ORACLE_SIGNER_KEYPAIR: z.string().optional(),
 
     // polymarket REST + CLOB + Polygon
@@ -43,13 +42,8 @@ const schema = z.object({
     HEDGER_LIVE_LISTENER_RECONNECT_MS: z.coerce.number().default(2_000),
     HEDGER_MAX_BACKFILL_SIGNATURES: z.coerce.number().default(1_000),
     /**
-     * When `true` (default), the live websocket listener is the primary
-     * hedge driver. After PR 2/5's hedge-first orchestration in
-     * apps/server lands and is enabled in production, set this to "false":
-     * the server will hedge synchronously as part of the trade request, and
-     * the hedger's only remaining role on the live path is the catch-up
-     * poller acting as a safety net for crashes mid-flow. The poller stays
-     * on regardless of this flag.
+     * The live listener records Solana trades within a second. When "false",
+     * only the slower poller records them.
      */
     HEDGER_LIVE_LISTENER_ENABLED: z
         .enum(["true", "false"])
@@ -62,8 +56,6 @@ const schema = z.object({
     HEDGER_WORKER_CONCURRENCY: z.coerce.number().default(5),
     HEDGER_WORKER_RATE_LIMIT_MAX: z.coerce.number().default(30),
     HEDGER_WORKER_RATE_LIMIT_MS: z.coerce.number().default(1_000),
-    HEDGER_SLIPPAGE_LIMIT_CENTS: z.coerce.number().default(2),
-    HEDGER_UNHEDGED_DELTA_CAP_USD: z.coerce.number().default(500),
 
     // resolver loop tuning
     HEDGER_RESOLVER_POLL_INTERVAL_MS: z.coerce.number().default(60_000),
@@ -85,17 +77,6 @@ const schema = z.object({
 
     // reconciler loop tuning
     HEDGER_RECONCILE_INTERVAL_MS: z.coerce.number().default(60_000),
-
-    // platform inventory liquidator (PR 4/5)
-    /** How often the liquidator scans for stale orphan rows. */
-    HEDGER_INVENTORY_LIQUIDATE_INTERVAL_MS: z.coerce.number().default(5 * 60_000),
-    /** How long an unconsumed PlatformInventory row may live before
-     *  liquidation kicks in. Older rows get a reverse Polymarket order
-     *  to unwind the position; the platform eats the spread. */
-    HEDGER_INVENTORY_LIQUIDATE_AFTER_HOURS: z.coerce.number().default(1),
-    /** Hard cap on shares per liquidation tick — prevents one giant orphan
-     *  from monopolising the rate-limited Polymarket connection. */
-    HEDGER_INVENTORY_LIQUIDATE_MAX_SHARES_PER_TICK: z.coerce.number().default(1_000),
 
     // health + admin endpoints
     HEDGER_HEALTH_PORT: z.coerce.number().default(4001),

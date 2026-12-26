@@ -2,10 +2,9 @@ import { Connection, Ed25519Program, Keypair, PublicKey } from "@solana/web3.js"
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import bs58 from "bs58";
 import { prisma } from "@solmarket/database";
-import { SolmarketClient } from "@solmarket/contract";
+import { SolmarketClient, type PreparedTransaction } from "@solmarket/contract";
 import { ENV } from "../config/config.env";
 import { decrypt_secret_key } from "./service.crypto";
-import chalk from "chalk";
 
 export interface PlaceOrderInput {
     userId: string;
@@ -32,24 +31,38 @@ export interface PlaceOrderResult {
 }
 
 export default class SolanaTradeService {
+    /** Signs a place_order transaction. Sends nothing. */
+    public async prepare_order(
+        user_id: string,
+        quote: SignedQuoteWire,
+    ): Promise<PreparedTransaction> {
+        const user_keypair: Keypair = await this.load_custodial_keypair(user_id);
+        return this.build_client().preparePlaceOrder({
+            user: user_keypair.publicKey,
+            userKeypair: user_keypair,
+            feePayer: this.load_fee_payer_keypair(),
+            quote: {
+                market: new PublicKey(quote.market),
+                side: quote.side as 0 | 1,
+                outcome: quote.outcome as 0 | 1,
+                price: quote.price,
+                size: BigInt(quote.size),
+                expiresAt: BigInt(quote.expiresAt),
+                nonce: Buffer.from(quote.nonceHex, "hex"),
+            },
+            userUsdc: this.derive_user_usdc(user_keypair.publicKey),
+            ed25519Ix: this.build_ed25519_ix(quote),
+        });
+    }
+
+    /** Old two-call flow. New trades go through the trade engine. */
     public async place_order(input: PlaceOrderInput): Promise<PlaceOrderResult> {
-        console.log(chalk.red("input came is : "), input);
         const user_keypair: Keypair = await this.load_custodial_keypair(input.userId);
         const market_pda = await this.load_market_pda(input.marketDbId);
         this.assert_quote_market(input.signedQuote, market_pda);
 
-        const fee_payer = this.load_fee_payer_keypair();
-        const client = this.build_client(fee_payer);
-        const ed25519_ix = this.build_ed25519_ix(input.signedQuote);
-        const user_usdc = this.derive_user_usdc(user_keypair.publicKey);
-        console.log(chalk.yellow("user usdc is : "), user_usdc);
-        const sig = await this.send_place_order(client, {
-            user: user_keypair,
-            fee_payer,
-            user_usdc,
-            quote: input.signedQuote,
-            ed25519_ix,
-        });
+        const prepared = await this.prepare_order(input.userId, input.signedQuote);
+        const sig = await this.build_client().sendAndConfirm(prepared);
 
         // Write the Fill row now so the user's portfolio reflects the trade
         // immediately, independent of hedger liveness. The hedger uses the
@@ -59,12 +72,6 @@ export default class SolanaTradeService {
             marketDbId: input.marketDbId,
             quote: input.signedQuote,
             txSignature: sig,
-        });
-
-        console.log(chalk.green("final payload is : "), {
-            txSignature: sig,
-            marketPda: market_pda.toBase58(),
-            userPubkey: user_keypair.publicKey.toBase58(),
         });
 
         return {
@@ -166,7 +173,7 @@ export default class SolanaTradeService {
         }
     }
 
-    private build_client(_user_keypair: Keypair): SolmarketClient {
+    public build_client(): SolmarketClient {
         const connection = new Connection(ENV.SERVER_SOLANA_RPC_URL, "confirmed");
         return new SolmarketClient({
             connection,
@@ -195,33 +202,5 @@ export default class SolanaTradeService {
     private derive_user_usdc(user_pubkey: PublicKey): PublicKey {
         const mint = new PublicKey(ENV.SERVER_USDC_MINT);
         return getAssociatedTokenAddressSync(mint, user_pubkey);
-    }
-
-    private async send_place_order(
-        client: SolmarketClient,
-        args: {
-            user: Keypair;
-            fee_payer: Keypair;
-            user_usdc: PublicKey;
-            quote: SignedQuoteWire;
-            ed25519_ix: Awaited<ReturnType<SolanaTradeService["build_ed25519_ix"]>>;
-        },
-    ): Promise<string> {
-        return client.placeOrder({
-            user: args.user.publicKey,
-            userKeypair: args.user,
-            feePayer: args.fee_payer,
-            quote: {
-                market: new PublicKey(args.quote.market),
-                side: args.quote.side as 0 | 1,
-                outcome: args.quote.outcome as 0 | 1,
-                price: args.quote.price,
-                size: BigInt(args.quote.size),
-                expiresAt: BigInt(args.quote.expiresAt),
-                nonce: Buffer.from(args.quote.nonceHex, "hex"),
-            },
-            userUsdc: args.user_usdc,
-            ed25519Ix: args.ed25519_ix,
-        });
     }
 }

@@ -73,14 +73,14 @@ export default class PreTradeValidator {
     private connection: Connection | null = null;
     private sdk: SolmarketClient | null = null;
 
-    // ─────────── Throwing API used by the hedge-first orchestrator ───────────
+    // ─────────── Throwing API used by the trade engine ───────────
     //
     // The legacy `validate()` method below returns a `ValidationResult` for the
-    // legacy POST /quote controller. The orchestrator wants typed throws that
+    // legacy POST /quote controller. The trade engine wants typed throws that
     // map straight to HTTP — the methods in this section throw `TradeError`.
 
     /**
-     * Single pre-flight gate the orchestrator calls before any external write.
+     * Single pre-flight gate the trade engine calls before any external write.
      * Runs gamma freshness, Polymarket min notional, platform funder balance,
      * and the user's USDC / share balance — in that order so we fail fast on
      * the cheapest checks first.
@@ -96,8 +96,8 @@ export default class PreTradeValidator {
         polymarketSide: Side;
         topAskCents: number | null;
         topBidCents: number | null;
-        /** Set to "no-hedge" when the orchestrator's `execute_no_hedge`
-         *  path is in use — skips Polymarket-only gates (min notional,
+        /** Set to "no-hedge" when hedging is off for the
+         *  market. Skips Polymarket-only gates (min notional,
          *  funder balance) that don't apply when we're not placing a
          *  Polymarket order. Defaults to "hedge". */
         mode?: "hedge" | "no-hedge";

@@ -1,0 +1,141 @@
+/// Where a trade is right now. Every change is saved before the next outside
+/// call, so a restarted server knows exactly what may already have happened.
+enum TradeStage {
+  /// Saved. Nothing has happened outside our database.
+  CREATED
+  /// Spare shares are reserved. Still nothing outside.
+  RESERVED
+  /// A Polymarket order is saved. It may or may not have been sent.
+  ORDERING
+  /// The Polymarket side is finished (or not needed). Solana not sent yet.
+  HEDGED
+  /// A Solana transaction is saved. It may or may not have landed.
+  SUBMITTING
+  COMPLETED
+  FAILED
+  /// The two sides disagree and code cannot safely decide. A person must look.
+  NEEDS_REVIEW
+}
+
+enum SpareReservationStatus {
+  ACTIVE
+  USED
+  RELEASED
+}
+
+enum PolymarketOrderStatus {
+  /// Not final yet. When postedAt is set the real result may be unknown.
+  OPEN
+  SETTLED
+}
+
+/// One user trade from start to finish. The server is the only owner.
+model Trade {
+  id        String @id @default(cuid())
+  requestId String
+  userId    String
+  user      User   @relation(fields: [userId], references: [id])
+  marketId  String
+  market    Market @relation(fields: [marketId], references: [id])
+
+  side            Side
+  outcome         Outcome
+  requestedShares Int
+  /// False when the platform takes the risk itself (hedging was off).
+  hedged          Boolean
+
+  stage   TradeStage @default(CREATED)
+  /// Goes up by one on every change. Stops two workers changing one trade.
+  version Int        @default(0)
+
+  /// Solana nonce. The program accepts each nonce once, so the user side can
+  /// never happen twice, even when we send it again.
+  nonce String @unique
+
+  filledShares   Int?
+  hedgeAvgCents  Int?
+  userPriceCents Int?
+
+  solanaTxSig                String?
+  solanaLastValidBlockHeight BigInt?
+  solanaAttempts             Int     @default(0)
+
+  failureCode    String?
+  failureStatus  Int?
+  failureMessage String?
+
+  fillId String? @unique
+  fill   Fill?   @relation(fields: [fillId], references: [id])
+
+  reservations SpareReservation[]
+  order        PolymarketOrder?
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  completedAt DateTime?
+
+  @@unique([userId, requestId])
+  @@index([stage, updatedAt])
+  @@index([marketId, stage])
+}
+
+/// Every order we send to Polymarket. Saved before it is sent.
+model PolymarketOrder {
+  id       String @id @default(cuid())
+  /// Polymarket's own order id (the order hash), known before sending.
+  orderId  String @unique
+  marketId String
+  market   Market @relation(fields: [marketId], references: [id])
+
+  /// Set for a user trade.
+  tradeId     String?            @unique
+  trade       Trade?             @relation(fields: [tradeId], references: [id])
+  /// Set for a sale of spare shares.
+  inventoryId String?
+  inventory   PlatformInventory? @relation(fields: [inventoryId], references: [id])
+
+  tokenId         String
+  side            Side
+  outcome         Outcome
+  requestedShares Int
+  limitCents      Int
+
+  status        PolymarketOrderStatus @default(OPEN)
+  /// Set just before the order is sent. Null means it was never sent.
+  postedAt      DateTime?
+  /// Exact fill in millionths of a share, so no part of a share is lost.
+  filledMicro   BigInt                @default(0)
+  avgPriceCents Int?
+  settledAt     DateTime?
+  createdAt     DateTime              @default(now())
+
+  @@index([status, createdAt])
+  @@index([marketId, status])
+}
+
+model SpareReservation {
+  id          String                 @id @default(cuid())
+  tradeId     String
+  trade       Trade                  @relation(fields: [tradeId], references: [id])
+  inventoryId String
+  inventory   PlatformInventory      @relation(fields: [inventoryId], references: [id])
+  shares      Int
+  status      SpareReservationStatus @default(ACTIVE)
+  createdAt   DateTime               @default(now())
+
+  @@unique([tradeId, inventoryId])
+  @@index([inventoryId, status])
+}
+
+/// The gap between our records and the real balances at the moment hedging was
+/// turned on. Later checks only look for new differences.
+model HedgeBaseline {
+  marketId  String   @id
+  market    Market   @relation(fields: [marketId], references: [id])
+  yesMicro  BigInt
+  noMicro   BigInt
+  solanaYes BigInt
+  solanaNo  BigInt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}

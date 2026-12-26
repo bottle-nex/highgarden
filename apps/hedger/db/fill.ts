@@ -48,8 +48,7 @@ export default class Fill {
      * worker retries) both insert the same nonce — the loser falls back
      * to a fresh lookup.
      *
-     * Returns `created` so the caller can tell first-time vs replay (used
-     * by the processor to decide whether to bump exposure).
+     * Returns `created` so the caller can tell first-time vs replay.
      */
     static async insert_idempotent(
         params: InsertFillParams,
@@ -80,38 +79,6 @@ export default class Fill {
             }
             throw err;
         }
-    }
-
-    /**
-     * Boot-recovery helper: returns every fill with its hedge status.
-     * Used by the exposure drift check to recompute "what should be
-     * unhedged" from authoritative tables.
-     */
-    static async list_with_hedge_status(): Promise<
-        {
-            marketId: string;
-            side: Side;
-            price: number;
-            size: number;
-            hedge: { status: string } | null;
-        }[]
-    > {
-        const rows = await prisma.fill.findMany({
-            select: {
-                marketId: true,
-                side: true,
-                price: true,
-                size: true,
-                hedge: { select: { status: true } },
-            },
-        });
-        return rows.map((r) => ({
-            marketId: r.marketId,
-            side: r.side,
-            price: r.price,
-            size: r.size,
-            hedge: r.hedge ? { status: r.hedge.status } : null,
-        }));
     }
 
     private static shape(

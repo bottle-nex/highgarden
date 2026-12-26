@@ -32,12 +32,9 @@ export interface ClaimResult {
     closePositionSignature: string | null;
 }
 
-/**
- * Single-call hedge-first trade response (PR 2/5 endpoint). The server has
- * already placed the Polymarket leg AND the Solana leg by the time the
- * client gets this back — no second round-trip needed.
- */
+/** A finished trade. Both the Polymarket and the Solana part are done. */
 export interface HedgeFirstTradeResult {
+    status: 'COMPLETED';
     txSignature: string;
     polymarketOrderId: string;
     filledShares: number;
@@ -48,6 +45,16 @@ export interface HedgeFirstTradeResult {
      *  placing a fresh Polymarket order. UI may want to surface this. */
     nettedFromInventory: boolean;
 }
+
+/** The server does not know the result yet. The trade may still happen. */
+export interface PendingTrade {
+    status: 'PENDING';
+    requestId: string;
+}
+
+/** How long the form keeps asking for a result before it gives up waiting. */
+const PENDING_LIMIT_MS = 120_000;
+const PENDING_POLL_MS = 3_000;
 
 export type TradingErrorReason =
     | 'OUT_OF_CAPACITY'
@@ -68,7 +75,7 @@ export type TradingErrorReason =
     | 'INSUFFICIENT_USDC'
     | 'STALE_BOOK'
     | 'TRADE_UNAVAILABLE'
-    | 'TRADE_RECONCILE_PENDING'
+    | 'USE_TRADE_ENDPOINT'
     | 'TRADE_ENDPOINT_DISABLED'
     | 'DUPLICATE_REQUEST'
     | 'NETWORK'
@@ -115,29 +122,41 @@ class TradingApi {
     }
 
     /**
-     * Hedge-first trade. Single round-trip; server places the Polymarket
-     * leg and the Solana leg in one orchestrated request. Generates a
-     * UUIDv4 `requestId` per call so retries from a flaky network return
-     * the same cached result instead of double-placing.
-     *
-     * Use this when `NEXT_PUBLIC_USE_HEDGE_FIRST_TRADE === "true"`. While
-     * the flag is off the panel falls back to the legacy two-call
-     * (`request_quote` + `place_order`) path for parity.
+     * Sends one trade and follows it until the result is known. A lost reply
+     * does not mean the trade failed, so we ask again with the same request
+     * id. The server returns the same trade for it and never makes a second.
      */
     public async trade(
         market_id: string,
         body: { side: 'BUY' | 'SELL'; outcome: 'YES' | 'NO'; size: number },
-    ): Promise<HedgeFirstTradeResult> {
+        on_pending: () => void,
+    ): Promise<HedgeFirstTradeResult | PendingTrade> {
         const requestId = generate_request_id();
-        try {
-            const { data } = await apiClient.post(`/markets/${market_id}/trade`, {
-                ...body,
-                requestId,
-            });
-            return data?.data as HedgeFirstTradeResult;
-        } catch (err: unknown) {
-            throw this.translate_error(err);
+        const url = `/markets/${market_id}/trade`;
+        const deadline = Date.now() + PENDING_LIMIT_MS;
+        let is_received = false;
+        while (Date.now() < deadline) {
+            try {
+                const { data } = is_received
+                    ? await apiClient.get(`${url}/${requestId}`)
+                    : await apiClient.post(url, { ...body, requestId });
+                const trade = data.data as HedgeFirstTradeResult | PendingTrade;
+                if (trade.status === 'COMPLETED') return trade;
+                is_received = true;
+            } catch (err: unknown) {
+                if (!this.is_result_unknown(err)) throw this.translate_error(err);
+            }
+            on_pending();
+            await new Promise((resolve) => setTimeout(resolve, PENDING_POLL_MS));
         }
+        return { status: 'PENDING', requestId };
+    }
+
+    /** True when the reply was lost or the server broke halfway. */
+    private is_result_unknown(err: unknown): boolean {
+        if (!this.is_axios_error(err) || !err.response) return true;
+        const code = err.response.data?.error?.code;
+        return (err.response.status ?? 0) >= 500 && (!code || code === 'INTERNAL_SERVER_ERROR');
     }
 
     private translate_error(err: unknown): TradingError {
@@ -193,11 +212,11 @@ class TradingApi {
                 'Trade unavailable right now. Try again shortly.',
             );
         }
-        if (code === 'TRADE_RECONCILE_PENDING') {
+        if (code === 'USE_TRADE_ENDPOINT') {
             return new TradingError(
-                'TRADE_RECONCILE_PENDING',
+                'USE_TRADE_ENDPOINT',
                 raw,
-                'Your trade is being finalized. Please refresh in a minute.',
+                'Please refresh the page to trade on this market.',
             );
         }
         if (code === 'TRADE_ENDPOINT_DISABLED') {
@@ -211,7 +230,7 @@ class TradingApi {
             return new TradingError(
                 'DUPLICATE_REQUEST',
                 raw,
-                'A previous trade is still being processed. Please wait.',
+                'This trade was already sent. Check your portfolio before trying again.',
             );
         }
         if (lower.includes('quoteexpired') || lower.includes('quote expired')) {
@@ -325,7 +344,7 @@ class TradingApi {
     }
 
     private is_axios_error(err: unknown): err is {
-        response?: { data?: { message?: string; error?: { code?: string } } };
+        response?: { status?: number; data?: { message?: string; error?: { code?: string } } };
         message?: string;
     } {
         return typeof err === 'object' && err !== null && 'response' in err;

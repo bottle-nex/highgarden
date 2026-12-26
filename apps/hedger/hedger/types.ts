@@ -33,15 +33,8 @@ export interface HedgeJobData {
     enqueuedAt: number;
 }
 
-/**
- * What the worker returns when the job completes. SKIPPED means the
- * hedge was already terminal when we picked the job up (recovery
- * scenario); FILLED / PARTIAL / FAILED mirror the DB hedge status.
- */
+/** `created` is false when the server had already saved this trade. */
 export interface HedgeJobResult {
-    status: "FILLED" | "PARTIAL" | "FAILED" | "SKIPPED";
-    filledSize?: number;
-    avgPriceCents?: number;
-    polymarketOrderId?: string;
-    reason?: string;
+    fillId: string;
+    created: boolean;
 }

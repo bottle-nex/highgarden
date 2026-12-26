@@ -5,7 +5,6 @@ import Hedger from "./hedger";
 import Resolver from "./resolver";
 import Reconciler from "./reconcile";
 import HealthServer from "./health";
-import PlatformInventoryLiquidator from "./inventory/liquidator";
 import MarketStatusPoller from "./market-status/poller";
 import HedgerRedisPublisher from "./redis-publisher";
 import { logger_for } from "./log/log";
@@ -31,7 +30,6 @@ export interface Services {
     readonly ingester: FillIngester;
     readonly resolver: Resolver;
     readonly reconciler: Reconciler;
-    readonly liquidator: PlatformInventoryLiquidator;
     /** Polymarket → DB mirror loop. Sets `Market.status` to RESOLVED /
      *  PAUSED based on gamma so the server's trade-time check can reject
      *  closed markets without hitting Polymarket on every request. */
@@ -58,13 +56,12 @@ export interface Services {
  *   2. Repos — depend only on the global Prisma client.
  *   3. HealthServer — no upward deps; constructed early so the
  *      ingester can take a reference.
- *   4. Hedger — depends on clients + repos. Built before the ingester
+ *   4. Hedger: records fills, depends on repos. Built before the ingester
  *      so the ingester's `on_fill` callback can close over
  *      `hedger.on_fill`.
  *   5. FillIngester — top-level service, fed by the chain.
  *   6. Resolver / Reconciler — independent loops that only read from
- *      Polymarket + DB; they don't drive the hedger directly except
- *      via the reconciler's future re-enqueue path.
+ *      Polymarket + DB; they don't drive the hedger.
  */
 export function init_services(): Services {
     const log = logger_for("init");
@@ -74,11 +71,10 @@ export function init_services(): Services {
     const poly = new PolymarketClient();
     const health = new HealthServer();
 
-    const hedger = new Hedger(solana, poly);
+    const hedger = new Hedger();
     const ingester = new FillIngester(solana, (ev, ctx) => hedger.on_fill(ev, ctx), health);
     const resolver = new Resolver(solana, poly);
-    const reconciler = new Reconciler(hedger, poly);
-    const liquidator = new PlatformInventoryLiquidator(poly);
+    const reconciler = new Reconciler(poly);
     const publisher = new HedgerRedisPublisher();
     const marketStatusPoller = new MarketStatusPoller(poly, publisher);
 
@@ -89,7 +85,6 @@ export function init_services(): Services {
         ingester,
         resolver,
         reconciler,
-        liquidator,
         marketStatusPoller,
         publisher,
         health,
@@ -99,8 +94,8 @@ export function init_services(): Services {
 /**
  * Brings every service online in dependency order:
  *
- *   1. Hedger first — its boot recovery completes any in-flight hedge
- *      from a previous crash before new fills are accepted.
+ *   1. Hedger first: it refreshes the risk numbers before new fills are
+ *      accepted.
  *   2. Ingester second — once `Hedger.start()` returns, fills can
  *      safely flow through `hedger.on_fill`.
  *   3. Resolver / Reconciler — independent timer loops; safe to start
@@ -109,14 +104,13 @@ export function init_services(): Services {
  *
  * Throws on the first error; the caller (index.ts) is responsible for
  * propagating to a non-zero exit. Partial-up state is acceptable
- * because the next start will re-run boot recovery.
+ * because every job is safe to run again.
  */
 export async function start_services(s: Services): Promise<void> {
     await s.hedger.start();
     await s.ingester.start();
     s.resolver.start();
     s.reconciler.start();
-    s.liquidator.start();
     s.marketStatusPoller.start();
     s.health.start();
 }
@@ -127,8 +121,8 @@ export async function start_services(s: Services): Promise<void> {
  *   1. Stop the timer loops (resolver, reconciler) so they cannot
  *      enqueue new work on Hedger.
  *   2. Stop the ingester so no new fills arrive.
- *   3. Stop the hedger — its worker is force-closed; in-flight jobs
- *      will be picked up by boot recovery on next start.
+ *   3. Stop the hedger: its worker is force-closed; the queue runs
+ *      interrupted jobs again on next start.
  *   4. Stop the health endpoint.
  *
  * Each step is independently `try`-wrapped: a failure in one service's
@@ -145,7 +139,6 @@ export async function stop_services(s: Services): Promise<void> {
             log.error({ err, label }, "stop step failed");
         }
     };
-    await safe("liquidator", () => s.liquidator.stop());
     await safe("marketStatusPoller", () => s.marketStatusPoller.stop());
     await safe("resolver", () => s.resolver.stop());
     await safe("reconciler", () => s.reconciler.stop());

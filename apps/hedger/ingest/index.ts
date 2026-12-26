@@ -47,9 +47,7 @@ export default class FillIngester {
 
     public async start(): Promise<void> {
         await this.cursor.load();
-        // Poller always runs — it's the safety net regardless of whether
-        // hedges are driven by the live listener (legacy) or by apps/server
-        // synchronously (PR 2/5 hedge-first orchestration).
+        // The poller always runs. It catches trades the live listener missed.
         this.poller = new Poller(this.solana, this.decoder, this.cursor, this.on_fill, this.health);
         this.poller.start();
 
@@ -64,11 +62,7 @@ export default class FillIngester {
             await this.listener.start();
             this.log.info("ingester up (listener: live, poller: catchup)");
         } else {
-            this.log.warn(
-                "HEDGER_LIVE_LISTENER_ENABLED=false — running in safety-net-only mode. " +
-                    "OrderFilled events should be driven by the server's hedge-first endpoint; " +
-                    "any events seen by the poller imply a server-side crash mid-flow.",
-            );
+            this.log.warn("HEDGER_LIVE_LISTENER_ENABLED=false, only the poller records fills");
             // Mark health as "live-connected" anyway so /healthz doesn't 503
             // when the listener is intentionally off. The poller's
             // mark_event() will gate the offline-grace check.

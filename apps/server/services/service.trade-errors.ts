@@ -1,7 +1,7 @@
 /**
- * Typed errors thrown out of the trade orchestrator + pre-trade validator.
+ * Typed errors thrown out of the trade engine + pre-trade validator.
  * Lives in its own file so the validator can throw `TradeError` without
- * pulling the whole orchestrator module (which would cause an import cycle).
+ * pulling the whole trade engine (which would cause an import cycle).
  *
  * Every code maps to a specific HTTP status that the controller surfaces
  * unchanged to the client.
@@ -16,7 +16,7 @@ export type TradeErrorCode =
     | "MARKET_CLOSED_ON_POLYMARKET"
     | "STALE_BOOK"
     | "TRADE_UNAVAILABLE"
-    | "TRADE_RECONCILE_PENDING"
+    | "DUPLICATE_REQUEST"
     | "INSUFFICIENT_USDC"
     | "INSUFFICIENT_TREASURY"
     | "INSUFFICIENT_SHARES"

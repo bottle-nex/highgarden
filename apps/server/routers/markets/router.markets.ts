@@ -35,10 +35,8 @@ markets_router.post("/:id/comments", rl.mutate, requireAuth, CreateCommentContro
 markets_router.post("/:id/quote", rl.trade, requireAuth, QuoteController.process);
 markets_router.post("/:id/place-order", rl.trade, requireAuth, PlaceOrderController.process);
 markets_router.post("/:id/claim", rl.mutate, requireAuth, ClaimController.process);
-// Hedge-first trade endpoint (PR 2/5). Disabled by default behind the
-// SERVER_TRADE_ENDPOINT_ENABLED env var; set to "true" once stable to flip
-// the frontend onto this path. Coexists with /quote + /place-order during
-// migration; the legacy two-call flow remains functional until PR 5.
+// One call per trade. Disabled unless SERVER_TRADE_ENDPOINT_ENABLED is "true".
 markets_router.post("/:id/trade", rl.trade, requireAuth, TradeController.process);
+markets_router.get("/:id/trade/:requestId", rl.read, requireAuth, TradeController.status);
 
 export default markets_router;
