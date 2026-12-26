@@ -173,7 +173,6 @@ export default function AdminPanel() {
     useEffect(() => {
         if (visited.current.has(active)) return;
         visited.current.add(active);
-        // eslint-disable-next-line react-hooks/set-state-in-effect
         void loadTab(active, true);
     }, [active, loadTab]);
 

@@ -1,5 +1,5 @@
 'use client';
-import { JSX, useEffect, useMemo, useRef, useState } from 'react';
+import { JSX, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
 import { toast } from 'sonner';
@@ -37,6 +37,8 @@ const QUICK_AMOUNTS_SHARES = [1, 5, 10, 50] as const;
  */
 const USE_HEDGE_FIRST_TRADE: boolean = process.env.NEXT_PUBLIC_USE_HEDGE_FIRST_TRADE === 'true';
 
+const subscribe_nothing = () => () => {};
+
 // Stable identity: the magicui <Confetti> destructures `globalOptions` with a
 // default object literal that is reallocated every render, which makes its
 // internal `canvasRef` useCallback churn and tears down the canvas-confetti
@@ -71,17 +73,20 @@ export default function TradeForm({ market }: Props): JSX.Element {
     const [amount, set_amount] = useState<string>('');
     const [input_mode, set_input_mode] = useState<InputMode>('USDC');
     const [submitting, set_submitting] = useState<boolean>(false);
+    /** The trade was sent, but the server does not know the result yet. */
+    const [pending, set_pending] = useState<boolean>(false);
     const [focused, set_focused] = useState<boolean>(false);
     const [img_error, set_img_error] = useState<boolean>(false);
-    const [mounted, set_mounted] = useState<boolean>(false);
+    // False on the server and during the first paint, true in the browser.
+    const mounted = useSyncExternalStore(
+        subscribe_nothing,
+        () => true,
+        () => false,
+    );
     const confetti_ref = useRef<ConfettiRef>(null);
     const form_ref = useRef<HTMLDivElement>(null);
     const requireAuth = useRequireAuth();
     const open_deposit_dialog = useDepositDialogStore((s) => s.setOpen);
-
-    useEffect(() => {
-        set_mounted(true);
-    }, []);
 
     const yes_depth = useOrderBookDepthStore(selectDepth(market.id, Outcome.YES));
     const no_depth = useOrderBookDepthStore(selectDepth(market.id, Outcome.NO));
@@ -196,18 +201,26 @@ export default function TradeForm({ market }: Props): JSX.Element {
     ]);
 
     /**
-     * PR 3 hedge-first path. Single round-trip; server places Polymarket
-     * leg AND Solana leg before returning. Uses the actual Polymarket fill
-     * price for the on-chain commit, so the spread is locked in (vs. the
-     * legacy two-call flow where Polymarket can move between quote and
-     * fill).
+     * One request does the Polymarket and the Solana part. Returns false when
+     * the result is still not known, so the caller does not celebrate.
      */
-    const submit_hedge_first = async () => {
-        const result = await trading_api.trade(market.id, {
-            side: tab,
-            outcome: selectedOutcome === Outcome.YES ? 'YES' : 'NO',
-            size: computed.shares,
-        });
+    const submit_hedge_first = async (): Promise<boolean> => {
+        const result = await trading_api.trade(
+            market.id,
+            {
+                side: tab,
+                outcome: selectedOutcome === Outcome.YES ? 'YES' : 'NO',
+                size: computed.shares,
+            },
+            () => set_pending(true),
+        );
+        if (result.status === 'PENDING') {
+            toast.info('Your trade is pending', {
+                description:
+                    'We do not know the result yet. Check your portfolio before you trade again.',
+            });
+            return false;
+        }
         apply_fill({
             marketId: market.id,
             side: tab === 'BUY' ? Side.BUY : Side.SELL,
@@ -225,6 +238,7 @@ export default function TradeForm({ market }: Props): JSX.Element {
             `${verb} ${result.filledShares} ${outcome_label} for $${result.totalUsd.toFixed(2)}`,
             { description },
         );
+        return true;
     };
 
     /**
@@ -269,7 +283,10 @@ export default function TradeForm({ market }: Props): JSX.Element {
         set_submitting(true);
         try {
             if (USE_HEDGE_FIRST_TRADE) {
-                await submit_hedge_first();
+                if (!(await submit_hedge_first())) {
+                    set_amount('');
+                    return;
+                }
             } else {
                 await submit_legacy_two_call();
             }
@@ -296,6 +313,7 @@ export default function TradeForm({ market }: Props): JSX.Element {
             toast.error(msg);
         } finally {
             set_submitting(false);
+            set_pending(false);
         }
     };
 
@@ -303,6 +321,7 @@ export default function TradeForm({ market }: Props): JSX.Element {
     const button_label = build_button_label({
         tab,
         submitting,
+        pending,
         disable_reason,
         computed,
         input_mode,
@@ -499,6 +518,7 @@ export default function TradeForm({ market }: Props): JSX.Element {
 interface ButtonLabelArgs {
     tab: 'BUY' | 'SELL';
     submitting: boolean;
+    pending: boolean;
     disable_reason: string | null;
     computed: { shares: number; usd: number };
     input_mode: InputMode;
@@ -507,10 +527,12 @@ interface ButtonLabelArgs {
 function build_button_label({
     tab,
     submitting,
+    pending,
     disable_reason,
     computed,
     input_mode,
 }: ButtonLabelArgs): string {
+    if (pending) return 'Trade pending…';
     if (submitting) return tab === 'BUY' ? 'Buying…' : 'Selling…';
     if (disable_reason) return tab === 'BUY' ? 'Buy' : 'Sell';
     if (input_mode === 'USDC') {

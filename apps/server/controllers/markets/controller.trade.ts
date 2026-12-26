@@ -1,36 +1,33 @@
 import type { Request, Response } from "express";
 import { z } from "zod";
 import ResponseWriter from "../../services/service.response";
-import TradeOrchestratorService, { TradeError } from "../../services/service.trade-orchestrator";
+import { TradeError } from "../../services/service.trade-errors";
+import type { TradeView } from "../../services/trade/trade.types";
 import { ENV } from "../../config/config.env";
 import { services } from "../../index";
 
 const body_schema = z.object({
     side: z.enum(["BUY", "SELL"]),
     outcome: z.enum(["YES", "NO"]),
-    size: z.coerce.number().int().positive(),
-    /** Optional client-supplied UUID for idempotency. */
+    size: z.coerce.number().int().positive().max(1_000_000),
+    /** Client id for this trade. Sending it again returns the same trade. */
     requestId: z.string().min(8).max(80).optional(),
 });
 
 /**
- * Hedge-first trade endpoint. Single round-trip: server places the
- * Polymarket hedge synchronously, then commits on Solana with the actual
- * fill data. Disabled by default behind `SERVER_TRADE_ENDPOINT_ENABLED`.
+ * Thin HTTP layer over the trade engine.
  *
- * Flow lives in {@link TradeOrchestratorService}; this controller is a thin
- * adapter that maps validation + orchestrator errors to HTTP responses
- * and serves cached results for repeated requestIds.
+ *   200  the trade is complete
+ *   202  the result is not known yet. Ask again with GET .../trade/:requestId
+ *   4xx / 5xx  the trade did not happen
  */
 export default class TradeController {
-    private static orchestrator = new TradeOrchestratorService();
-
     static async process(req: Request, res: Response) {
         if (!ENV.SERVER_TRADE_ENDPOINT_ENABLED) {
             return ResponseWriter.error(
                 res,
                 "TRADE_ENDPOINT_DISABLED",
-                "hedge-first trade endpoint is disabled — set SERVER_TRADE_ENDPOINT_ENABLED=true",
+                "trade endpoint is disabled. Set SERVER_TRADE_ENDPOINT_ENABLED=true",
                 undefined,
                 503,
             );
@@ -46,153 +43,58 @@ export default class TradeController {
             return ResponseWriter.invalid_data(res, `Invalid trade payload: ${issue}`);
         }
 
-        // ACTIVE MODE: Solana-only execution with REAL Polymarket pricing.
-        // Trades execute on Solana but no Polymarket order is placed —
-        // platform takes 100% of user exposure. Production `run_with_idempotency`
-        // (kept below) is the path to switch to when re-enabling Polymarket
-        // hedging.
-        return TradeController.execute_trade_no_hedge(req.user.id, market_id, parsed.data, res);
-    }
-
-    /**
-     * Calls `TradeOrchestratorService.execute_no_hedge`, which reads the
-     * live Polymarket book for the price reference, applies the spread,
-     * signs the quote, and submits place_order on-chain. No Polymarket
-     * order is placed and no Hedge row is written. Quote + Fill + Claim
-     * are still persisted, so the portfolio + resolution + claim flow
-     * works end-to-end.
-     *
-     * Fails with `STALE_BOOK` 503 if the Polymarket book has no liquidity
-     * on the side we'd be referencing — never falls back to a hardcoded
-     * price.
-     *
-     * To re-enable Polymarket hedging:
-     *   1. Change the `process()` call above back to `run_with_idempotency`.
-     *   2. Delete this method (optional — it stays harmless if unused).
-     */
-    private static async execute_trade_no_hedge(
-        user_id: string,
-        market_id: string,
-        body: z.infer<typeof body_schema>,
-        res: Response,
-    ): Promise<void> {
         try {
-            const result = await TradeController.orchestrator.execute_no_hedge({
-                userId: user_id,
-                marketDbId: market_id,
-                side: body.side,
-                outcome: body.outcome,
-                sizeShares: body.size,
-                requestId: body.requestId,
-            });
-            res.status(200).json(TradeController.build_success_body(result));
+            const view = await services.trades.engine.execute(
+                {
+                    userId: req.user.id,
+                    marketDbId: market_id,
+                    side: parsed.data.side,
+                    outcome: parsed.data.outcome,
+                    sizeShares: parsed.data.size,
+                    requestId: parsed.data.requestId,
+                },
+                ENV.SERVER_TRADE_WAIT_MS,
+            );
+            return TradeController.send_view(res, view);
         } catch (err) {
             if (err instanceof TradeError) {
-                res.status(err.status).json(TradeController.build_error_body(err));
-                return;
+                return ResponseWriter.error(res, err.code, err.message, undefined, err.status);
             }
-            console.error("[markets/trade:no-hedge]", err);
-            ResponseWriter.system_error(res);
+            console.error("[markets/trade]", err);
+            return ResponseWriter.system_error(res);
         }
     }
 
-    private static async run_with_idempotency(
-        user_id: string,
-        market_id: string,
-        body: z.infer<typeof body_schema>,
-        res: Response,
-    ): Promise<void> {
-        const request_id = body.requestId ?? crypto.randomUUID();
-        const claim = await services.trade_idempotency.claim(request_id);
-
-        if (claim.kind === "completed") {
-            res.status(claim.result.status).json(claim.result.body);
-            return;
-        }
-        if (claim.kind === "in_flight") {
-            ResponseWriter.error(
-                res,
-                "DUPLICATE_REQUEST",
-                "a trade with this requestId is already in flight",
-                undefined,
-                409,
-            );
-            return;
-        }
-
-        await TradeController.execute_trade(user_id, market_id, body, request_id, res);
-    }
-
-    private static async execute_trade(
-        user_id: string,
-        market_id: string,
-        body: z.infer<typeof body_schema>,
-        request_id: string,
-        res: Response,
-    ): Promise<void> {
+    /** What happened to a trade this user sent earlier. */
+    static async status(req: Request, res: Response) {
+        if (!req.user) return ResponseWriter.not_authorized(res);
+        const request_id = typeof req.params.requestId === "string" ? req.params.requestId : "";
         try {
-            const result = await TradeController.orchestrator.execute({
-                userId: user_id,
-                marketDbId: market_id,
-                side: body.side,
-                outcome: body.outcome,
-                sizeShares: body.size,
-                requestId: request_id,
-            });
-            const response_body = TradeController.build_success_body(result);
-            await services.trade_idempotency.complete(request_id, {
-                status: 200,
-                body: response_body,
-            });
-            res.status(200).json(response_body);
+            const view = await services.trades.engine.get_view(req.user.id, request_id);
+            if (!view) return ResponseWriter.not_found(res, "trade not found");
+            return TradeController.send_view(res, view);
         } catch (err) {
-            await TradeController.handle_failure(err, request_id, res);
+            console.error("[markets/trade-status]", err);
+            return ResponseWriter.system_error(res);
         }
     }
 
-    private static async handle_failure(
-        err: unknown,
-        request_id: string,
-        res: Response,
-    ): Promise<void> {
-        if (err instanceof TradeError) {
-            const body = TradeController.build_error_body(err);
-            await services.trade_idempotency.complete(request_id, {
-                status: err.status,
-                body,
-            });
-            res.status(err.status).json(body);
-            return;
+    private static send_view(res: Response, view: TradeView) {
+        if (view.state === "COMPLETED") {
+            return ResponseWriter.success(
+                res,
+                { status: "COMPLETED", ...view.result },
+                "Trade executed",
+            );
         }
-        console.error("[markets/trade]", err);
-        // Don't cache unknown errors — let the user retry cleanly.
-        await services.trade_idempotency.release(request_id);
-        ResponseWriter.system_error(res);
-    }
-
-    private static build_success_body(result: {
-        txSignature: string;
-        polymarketOrderId: string;
-        filledShares: number;
-        pricePaidCents: number;
-        totalUsd: number;
-        requestId: string;
-        nettedFromInventory: boolean;
-    }) {
-        return {
-            success: true,
-            data: result,
-            message: "Trade executed",
-            meta: { timestamp: new Date().toISOString() },
-        };
-    }
-
-    private static build_error_body(err: TradeError) {
-        return {
-            success: false,
-            message: err.message,
-            error: { code: err.code },
-            meta: { timestamp: new Date().toISOString() },
-        };
+        if (view.state === "PENDING") {
+            return ResponseWriter.success(
+                res,
+                { status: "PENDING", requestId: view.requestId },
+                "Trade is pending",
+                202,
+            );
+        }
+        return ResponseWriter.error(res, view.code, view.message, undefined, view.status);
     }
 }

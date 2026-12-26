@@ -258,6 +258,7 @@ function EventBtcPriceChart({
         const { interval, limit } = range_to_klines(range);
         let cancelled = false;
         let teardown: (() => void) | null = null;
+        // eslint-disable-next-line react-hooks/set-state-in-effect
         set_status('loading');
 
         set_klines([]);

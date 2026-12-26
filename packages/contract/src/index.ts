@@ -8,7 +8,7 @@
  * `SolmarketClient` and use its methods.
  */
 
-export { SolmarketClient } from "./client";
+export { SolmarketClient, TransactionFailedError } from "./client";
 export type { SolmarketClientOptions } from "./client";
 
 export {
@@ -67,6 +67,7 @@ export type {
   Outcome,
   PlaceOrderParams,
   PositionClosedEvent,
+  PreparedTransaction,
   QuoteInput,
   ResolveMarketParams,
   UsedNonceAccount,

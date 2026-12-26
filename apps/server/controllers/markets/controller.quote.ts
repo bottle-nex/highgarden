@@ -25,8 +25,7 @@ interface ResolvedMarket {
 }
 
 /**
- * @deprecated Slated for removal in PR 5 (final). The hedge-first
- * orchestrator at `POST /api/v1/markets/:id/trade` (see
+ * @deprecated Slated for removal in PR 5 (final). The trade engine at `POST /api/v1/markets/:id/trade` (see
  * controller.trade.ts) replaces the two-call quote/place-order flow.
  * This controller stays around as the rollback path during migration —
  * delete only after the new endpoint has soaked in production for at
@@ -138,6 +137,19 @@ export default class QuoteController {
         });
         if (!row) {
             return { error: (res) => ResponseWriter.not_found(res, "market not found") };
+        }
+        if (row.hedgingEnabled) {
+            // This flow cannot hedge, so it must not touch a hedged market.
+            return {
+                error: (res) =>
+                    ResponseWriter.error(
+                        res,
+                        "USE_TRADE_ENDPOINT",
+                        "this market only accepts POST /markets/:id/trade",
+                        undefined,
+                        409,
+                    ),
+            };
         }
         if (!row.solanaMarketPda) {
             return {

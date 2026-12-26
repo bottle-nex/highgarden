@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import { z } from "zod";
 import ResponseWriter from "../../services/service.response";
+import { prisma } from "@solmarket/database";
 import SolanaTradeService from "../../services/service.solana-trade";
 
 const signed_quote_schema = z.object({
@@ -16,13 +17,13 @@ const signed_quote_schema = z.object({
 });
 
 /**
- * @deprecated Slated for removal in PR 5 (final). The hedge-first
- * orchestrator at `POST /api/v1/markets/:id/trade` (see
+ * @deprecated Slated for removal in PR 5 (final). The trade
+ * engine at `POST /api/v1/markets/:id/trade` (see
  * controller.trade.ts) replaces the two-call quote/place-order flow.
  * This controller stays around as the rollback path during migration —
  * delete only after the new endpoint has soaked in production for at
  * least a week with no rollback. SolanaTradeService itself is NOT
- * deprecated; the trade orchestrator still depends on it.
+ * deprecated; the trade engine still depends on it.
  */
 export default class PlaceOrderController {
     private static trade = new SolanaTradeService();
@@ -44,6 +45,21 @@ export default class PlaceOrderController {
             return ResponseWriter.invalid_data(
                 res,
                 `Invalid signed quote: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+            );
+        }
+
+        // This flow cannot hedge, so it must not touch a hedged market.
+        const market = await prisma.market.findUnique({
+            where: { id: market_id },
+            select: { hedgingEnabled: true },
+        });
+        if (market?.hedgingEnabled) {
+            return ResponseWriter.error(
+                res,
+                "USE_TRADE_ENDPOINT",
+                "this market only accepts POST /markets/:id/trade",
+                undefined,
+                409,
             );
         }
 

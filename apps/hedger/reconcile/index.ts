@@ -5,15 +5,11 @@ import { logger_for } from "../log/log";
 import type PolymarketClient from "../clients/polymarket";
 import Market from "../db/market";
 import ResolverDb from "../db/resolver";
-import Hedge from "../db/hedge";
-import type Hedger from "../hedger";
-
-/** A hedge in HEDGING state for longer than this is considered stuck. */
-const STUCK_HEDGE_THRESHOLD_MS = 5 * 60 * 1000;
 
 /**
- * Periodic safety net that catches drift between our DB, Polymarket's
- * gamma, and the hedge worker. Three concerns:
+ * Periodic safety net that catches drift between our DB and Polymarket's
+ * gamma. Share counts are checked by the server's trade reconciler. Two
+ * concerns here:
  *
  *   1. **UMA dispute reversal** — if a market we recorded as resolved
  *      flips back to "not closed" or becomes ambiguous on gamma, that
@@ -23,25 +19,14 @@ const STUCK_HEDGE_THRESHOLD_MS = 5 * 60 * 1000;
  *   2. **Outcome flip** — if gamma still says closed but the winning
  *      side flipped, update `winningOutcome` and alert. Rare but
  *      possible during dispute resolution.
- *
- *   3. **Stuck hedges** — hedges sitting in HEDGING for over 5 minutes
- *      are flagged. The worker normally either fills/fails fast; long
- *      HEDGING means a Polymarket call is hanging or BullMQ lost the
- *      job. Currently a log-only signal; ops takes manual action.
- *
- * Constructor takes a `Hedger` reference for symmetry with future
- * "re-enqueue this missed fill" logic. The dependency arrow points one
- * way (Reconciler → Hedger) — Hedger has no idea Reconciler exists.
  */
 export default class Reconciler {
     private readonly log = logger_for("reconciler");
-    private readonly hedger: Hedger;
     private readonly poly: PolymarketClient;
     private interval_handle: ReturnType<typeof setInterval> | null = null;
     private running = false;
 
-    constructor(hedger: Hedger, poly: PolymarketClient) {
-        this.hedger = hedger;
+    constructor(poly: PolymarketClient) {
         this.poly = poly;
     }
 
@@ -66,7 +51,6 @@ export default class Reconciler {
         this.running = true;
         try {
             await this.detect_uma_dispute_reversal();
-            await this.detect_stuck_hedges();
         } catch (err) {
             this.log.error({ err }, "reconcile tick failed");
         } finally {
@@ -144,29 +128,5 @@ export default class Reconciler {
             ">>> RECONCILE: winning outcome changed since first detection",
         );
         await ResolverDb.update_winning_outcome(market_id, live);
-    }
-
-    // ──────────────── Stuck hedges ────────────────
-
-    /**
-     * Flags any hedge sitting in HEDGING longer than the threshold. Today
-     * this is a log-only signal — manual intervention is expected. Future
-     * iterations could reset the row to PENDING and re-enqueue via
-     * {@link Hedger.on_fill}; the dedupe keeps that safe.
-     */
-    private async detect_stuck_hedges(): Promise<void> {
-        const cutoff = new Date(Date.now() - STUCK_HEDGE_THRESHOLD_MS);
-        const stuck = await Hedge.list_stuck(cutoff);
-        for (const row of stuck) {
-            this.log.warn(
-                {
-                    hedgeId: row.id,
-                    fillId: row.fillId,
-                    attempts: row.attempts,
-                    stuckSinceMs: Date.now() - row.updatedAt.getTime(),
-                },
-                "hedge stuck in HEDGING > 5min",
-            );
-        }
     }
 }

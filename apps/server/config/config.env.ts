@@ -46,11 +46,29 @@ const env_schema = z.object({
     SERVER_POLYMARKET_API_SECRET: z.string().optional(),
     SERVER_POLYMARKET_API_PASSPHRASE: z.string().optional(),
 
-    // Hedge-first trade orchestration tunables (PR 2/5).
+    // ── Trade flow ──
+    /**
+     * Main hedging switch. A trade is hedged only when this is "true" AND the
+     * market itself is switched on with `bun run hedging on <marketId>`.
+     */
+    SERVER_HEDGING_ENABLED: z
+        .enum(["true", "false"])
+        .default("false")
+        .transform((s) => s === "true"),
+    /** How long a request waits before the user is told "pending". */
+    SERVER_TRADE_WAIT_MS: z.coerce.number().default(20_000),
+    SERVER_TRADE_RECOVERY_INTERVAL_MS: z.coerce.number().default(5_000),
+    /** How often our records are compared with Polymarket and Solana. */
+    SERVER_RECONCILE_INTERVAL_MS: z.coerce.number().default(60_000),
+    /** Largest gap allowed, in millionths of a share. Covers rounding only. */
+    SERVER_RECONCILE_TOLERANCE_MICRO: z.coerce.number().default(10_000),
+    SERVER_SPARE_SALE_INTERVAL_MS: z.coerce.number().default(5 * 60_000),
+    /** Spare shares older than this are sold back to Polymarket. */
+    SERVER_SPARE_SALE_AFTER_HOURS: z.coerce.number().default(1),
+    SERVER_SPARE_SALE_MAX_SHARES: z.coerce.number().default(1_000),
     SERVER_TRADE_HEDGE_TIMEOUT_MS: z.coerce.number().default(8000),
     SERVER_TRADE_SOLANA_RETRY_ATTEMPTS: z.coerce.number().default(3),
     SERVER_TRADE_SOLANA_RETRY_BACKOFF_MS: z.coerce.number().default(500),
-    SERVER_TRADE_IDEMPOTENCY_TTL_SEC: z.coerce.number().default(60),
     /**
      * Feature flag: when "true", POST /api/v1/markets/:id/trade is enabled.
      * Default is "false" so PR 2 lands as a no-op for users; flipping in

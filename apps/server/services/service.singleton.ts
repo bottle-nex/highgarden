@@ -11,7 +11,7 @@ import NewsService from "./service.news";
 import { ClobClient } from "../polymarket/clob";
 import SolanaAdminService from "./service.solana-admin";
 import NonceSweeperService from "./service.nonce-sweeper";
-import TradeIdempotencyService from "./service.trade-idempotency";
+import { build_trade_services, type TradeServices } from "./trade";
 import CoinGeckoPriceFeed from "./service.price-feed";
 import SolDepositPoller from "./service.sol-deposit-poller";
 import RoundAnchorRecorder from "./service.round-anchor";
@@ -28,7 +28,7 @@ export default class Services {
     public news!: NewsService;
     public solana_admin!: SolanaAdminService;
     public nonce_sweeper!: NonceSweeperService;
-    public trade_idempotency!: TradeIdempotencyService;
+    public trades!: TradeServices;
     public price_feed!: CoinGeckoPriceFeed;
     public sol_deposit_poller!: SolDepositPoller;
     public round_anchor!: RoundAnchorRecorder;
@@ -45,7 +45,7 @@ export default class Services {
         this.news = new NewsService();
         this.solana_admin = new SolanaAdminService();
         this.nonce_sweeper = new NonceSweeperService();
-        this.trade_idempotency = new TradeIdempotencyService(this.redis);
+        this.trades = build_trade_services();
         this.price_feed = new CoinGeckoPriceFeed();
         this.sol_deposit_poller = new SolDepositPoller(this.price_feed);
         this.round_anchor = new RoundAnchorRecorder();
@@ -53,6 +53,7 @@ export default class Services {
         await this.token_index.start();
         this.nonce_sweeper.start();
         this.sol_deposit_poller.start();
+        this.trades.worker.start();
         // Fire-and-forget: load_symbols hits Postgres and is non-critical to
         // boot. If it throws, the recorder logs and the request handler
         // serving /round-anchor will simply return 404 (no row).

@@ -1,5 +1,12 @@
 # Hedger v2 — Plain English Guide
 
+> **Changed: the hedger no longer places Polymarket orders.** The server now owns
+> every hedge from start to end (`apps/server/services/trade/`), so the two can never
+> both hedge one trade. The hedger saves fills it sees on Solana, updates the unhedged
+> risk number, resolves markets and redeems winnings. The parts below about placing
+> orders, `HedgeRepo` hedge methods, order recovery, and on-chain auto-pause describe
+> the old design.
+
 ## What does the hedger do?
 
 When a user buys or sells a prediction market contract on **Solana**, the protocol takes the other side of that trade. To avoid being stuck holding that position, the hedger automatically mirrors the same trade on **Polymarket** (a separate prediction market). That way, if the user wins, the protocol wins on Polymarket too — the risk is neutralised.

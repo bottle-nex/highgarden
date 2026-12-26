@@ -3,6 +3,8 @@
  * dragging in any app-specific imports (database, logger, etc.).
  */
 
+import type { SignedOrder } from "@polymarket/clob-client-v2";
+
 /** "BUY" / "SELL" matches @solmarket/database's Side enum so the value flows
  *  through callers unchanged. Defined locally to keep this package
  *  database-independent. */
@@ -20,29 +22,41 @@ export interface BookTop {
   bestAskSize: number | null;
 }
 
-/**
- * Args for placing an immediate-or-cancel (FAK) order on Polymarket. The
- * `clientOrderId` is the dedupe primitive: Polymarket guarantees at-most-
- * once execution per (api_key, client_order_id) tuple, so on retry we
- * resubmit the same id rather than risk a duplicate.
- */
-export interface PlaceMarketOrderInput {
+export interface MarketOrderInput {
   tokenId: string;
   side: OrderSide;
   sizeShares: number;
+  /** Worst price we accept. */
   priceCents: number;
   tickSize: string;
   negRisk: boolean;
-  clientOrderId: string;
 }
 
-export interface PlaceMarketOrderResult {
-  polymarketOrderId: string | null;
-  filledShares: number;
-  avgPriceCents: number | null;
-  fullyFilled: boolean;
-  raw?: unknown;
+/** A signed order that has not been sent. Save `orderId` before sending. */
+export interface PreparedOrder {
+  orderId: string;
+  signed: SignedOrder;
 }
+
+/** UNKNOWN means the order may have filled. Check it with `find_order`. */
+export type SubmitOrderResult =
+  | { kind: "FILLED"; orderId: string; filledMicro: bigint; avgPriceCents: number }
+  | { kind: "REJECTED"; reason: string }
+  | { kind: "UNKNOWN"; reason: string };
+
+export interface FindOrderInput {
+  orderId: string;
+  tokenId: string;
+  postedAt: Date;
+}
+
+export type FindOrderResult =
+  | { state: "FINAL"; filledMicro: bigint; avgPriceCents: number | null }
+  /** Trades exist but the order itself is no longer listed. */
+  | { state: "TRADES_ONLY"; filledMicro: bigint; avgPriceCents: number | null }
+  | { state: "NOT_FINAL" }
+  /** `otherOrderIds` are our other recent orders on the same token. */
+  | { state: "NOT_FOUND"; otherOrderIds: string[] };
 
 /**
  * Resolution snapshot pulled from Polymarket's gamma API.

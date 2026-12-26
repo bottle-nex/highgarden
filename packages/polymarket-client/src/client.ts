@@ -1,19 +1,27 @@
 import {
+  ApiError,
+  AssetType,
   ClobClient,
   Chain,
   OrderType,
   Side as PolySide,
+  getContractConfig,
+  isV2Order,
   type ApiKeyCreds,
 } from "@polymarket/clob-client-v2";
 import { Wallet, providers, Contract } from "ethers";
 import { type LoggerLike, type PolymarketClientConfig, noop_logger } from "./config";
-import { RetryableError, UnrecoverableError } from "./errors";
+import { RetryableError } from "./errors";
+import { compute_order_id } from "./order-id";
 import type {
   BookTop,
+  FindOrderInput,
+  FindOrderResult,
   GammaResolution,
-  PlaceMarketOrderInput,
-  PlaceMarketOrderResult,
+  MarketOrderInput,
+  PreparedOrder,
   RedeemOutcome,
+  SubmitOrderResult,
 } from "./types";
 
 // ──────────────── Polygon constants (CTF redemption) ────────────────
@@ -65,14 +73,16 @@ interface RawGammaMarket {
  * and the Polygon CTF contract for redemption.
  *
  * Resource lifecycles are lazy: the CLOB client is constructed on the first
- * `place_market_order` call, and the Polygon signer is constructed on the
- * first `redeem_positions` call. Reads (`get_top_of_book`, `get_book`,
- * gamma) hit the public REST surface directly and require no credentials.
+ * authenticated call, and the Polygon signer on the first `redeem_positions`
+ * call. Reads (`get_top_of_book`, `get_book`, gamma) hit the public REST
+ * surface directly and require no credentials.
  *
- * Dry-run mode: if any CLOB credential is missing, the client logs a warning
- * once and `place_market_order` returns a synthetic "fully filled" result
- * without contacting Polymarket. Reads stay live regardless. This is the
- * mode used in dev / on machines without secrets.
+ * Orders are placed in two steps so a crash can never lose one:
+ *   1. {@link prepare_market_order} signs the order and works out its id.
+ *      The caller saves that id.
+ *   2. {@link submit_order} sends it once.
+ * When the answer is unclear, {@link find_order} asks Polymarket what
+ * really happened to that id.
  */
 export class PolymarketClient {
   private readonly cfg: PolymarketClientConfig;
@@ -118,35 +128,20 @@ export class PolymarketClient {
 
   // ──────────────── CLOB authenticated ────────────────
 
-  /**
-   * True when CLOB credentials are missing. In that case
-   * {@link place_market_order} returns a synthetic fill instead of hitting
-   * Polymarket. The first dry-run probe logs a warning so the operator
-   * doesn't ship to prod without creds by accident.
-   */
-  public is_dry_run(): boolean {
-    if (this.dry_run_cached !== null) return this.dry_run_cached;
-    const creds_present =
+  /** True when every credential needed to trade is present. */
+  public can_trade(): boolean {
+    return (
       !!this.cfg.privateKey &&
       !!this.cfg.funderAddress &&
       !!this.cfg.apiKey &&
       !!this.cfg.apiSecret &&
-      !!this.cfg.apiPassphrase;
-    this.dry_run_cached = !creds_present;
-    if (this.dry_run_cached && !this.dry_run_warned) {
-      this.dry_run_warned = true;
-      this.log.warn(
-        {},
-        "polymarket credentials missing — running in DRY-RUN mode. Hedge orders will be logged but NOT placed.",
-      );
-    }
-    return this.dry_run_cached;
+      !!this.cfg.apiPassphrase
+    );
   }
 
   /**
    * Returns top of book in integer-cents from Polymarket's public REST
-   * `/book` endpoint. No credentials required — reading the orderbook is
-   * unauthenticated, even when `place_market_order` is in dry-run.
+   * `/book` endpoint. No credentials required.
    */
   public async get_top_of_book(token_id: string): Promise<BookTop> {
     const url = `${this.cfg.restUrl}/book?token_id=${token_id}`;
@@ -173,33 +168,99 @@ export class PolymarketClient {
   }
 
   /**
-   * Places an immediate-or-cancel (FAK) order on Polymarket. Returns the
-   * filled portion plus average price; the caller decides whether a partial
-   * fill warrants retry or accepts the partial.
+   * Signs a fill-now-or-cancel (FAK) order and works out its id. Sends
+   * nothing, so it is safe to call and then crash.
    *
-   * Error classification: messages matching "invalid signature", "not
-   * allowed", "forbidden", "invalid token", or "blocked" map to
-   * {@link UnrecoverableError} (don't retry); everything else becomes
-   * {@link RetryableError}.
-   *
-   * Dollar / share semantics:
-   *   BUY  → maker side = USDC,   taker side = shares  (amount = shares × price)
-   *   SELL → maker side = shares, taker side = USDC    (amount = shares)
+   *   BUY  → amount is dollars (shares × price)
+   *   SELL → amount is shares
    */
-  public async place_market_order(input: PlaceMarketOrderInput): Promise<PlaceMarketOrderResult> {
-    if (this.is_dry_run()) return this.simulate_dry_run(input);
-    const payload = this.build_order_payload(input);
-    const options = this.build_order_options(input);
-    try {
-      const resp = await this.get_clob_client().createAndPostMarketOrder(
-        payload,
-        options,
-        OrderType.FAK,
-      );
-      return this.interpret_order_response(resp, input);
-    } catch (err) {
-      throw this.classify_order_error(err);
+  public async prepare_market_order(input: MarketOrderInput): Promise<PreparedOrder> {
+    const price = input.priceCents / 100;
+    const amount =
+      input.side === "BUY"
+        ? Math.round(input.sizeShares * input.priceCents) / 100
+        : input.sizeShares;
+    const signed = await this.get_clob_client().createMarketOrder(
+      {
+        tokenID: input.tokenId,
+        price,
+        amount,
+        side: input.side === "BUY" ? PolySide.BUY : PolySide.SELL,
+      },
+      {
+        tickSize: input.tickSize as "0.1" | "0.01" | "0.001" | "0.0001",
+        negRisk: input.negRisk,
+      },
+    );
+    if (!isV2Order(signed)) {
+      throw new Error("polymarket asked for an old order version that we cannot track");
     }
+    const contracts = getContractConfig(Chain.POLYGON);
+    const exchange = input.negRisk ? contracts.negRiskExchangeV2 : contracts.exchangeV2;
+    return { orderId: compute_order_id(signed, Chain.POLYGON, exchange), signed };
+  }
+
+  /**
+   * Sends a prepared order once. Never throws: every problem is either a
+   * clear "no" (REJECTED) or UNKNOWN, and UNKNOWN must be checked with
+   * {@link find_order}. It must never be read as "nothing happened".
+   */
+  public async submit_order(
+    prepared: PreparedOrder,
+    side: "BUY" | "SELL",
+  ): Promise<SubmitOrderResult> {
+    try {
+      const resp = await this.get_clob_client().postOrder(prepared.signed, OrderType.FAK);
+      return this.read_order_response(resp, side);
+    } catch (err) {
+      return this.read_order_error(err);
+    }
+  }
+
+  /**
+   * Asks Polymarket what happened to one order. Throws when Polymarket
+   * cannot be reached, so "could not ask" never looks like "not found".
+   */
+  public async find_order(input: FindOrderInput): Promise<FindOrderResult> {
+    const clob = this.get_clob_client();
+    const after = Math.floor(input.postedAt.getTime() / 1000) - 60;
+    const order = await this.get_order_or_null(input.orderId);
+    const trades = await clob.getTrades({ asset_id: input.tokenId, after: String(after) });
+
+    let filled_micro = 0n;
+    let cost_micro = 0n;
+    const other_order_ids = new Set<string>();
+    for (const trade of trades) {
+      if (trade.trader_side === "MAKER" || trade.status.toUpperCase().includes("FAILED")) continue;
+      if (trade.taker_order_id.toLowerCase() !== input.orderId.toLowerCase()) {
+        other_order_ids.add(trade.taker_order_id);
+        continue;
+      }
+      filled_micro += to_micro(trade.size);
+      cost_micro += to_micro(Number(trade.size) * Number(trade.price));
+    }
+    const fill = { filledMicro: filled_micro, avgPriceCents: avg_cents(cost_micro, filled_micro) };
+
+    if (!order) {
+      return filled_micro > 0n
+        ? { state: "TRADES_ONLY", ...fill }
+        : { state: "NOT_FOUND", otherOrderIds: [...other_order_ids] };
+    }
+    const status = order.status.toUpperCase();
+    const is_open = status.includes("LIVE") || status.includes("DELAYED");
+    // The order can show as matched a moment before its trades are listed.
+    if (is_open || to_micro(order.size_matched) !== filled_micro) return { state: "NOT_FINAL" };
+    return { state: "FINAL", ...fill };
+  }
+
+  /** Shares of one token the platform really holds, in millionths. */
+  public async get_share_balance_micro(token_id: string): Promise<bigint> {
+    const clob = this.get_clob_client();
+    const params = { asset_type: AssetType.CONDITIONAL, token_id };
+    await clob.updateBalanceAllowance(params);
+    const { balance } = await clob.getBalanceAllowance(params);
+    if (!/^\d+$/.test(String(balance))) throw new Error("polymarket returned no share balance");
+    return BigInt(balance);
   }
 
   // ──────────────── Gamma resolution detection ────────────────
@@ -257,13 +318,11 @@ export class PolymarketClient {
   // ──────────────── Internals: CLOB ────────────────
 
   /**
-   * Lazily constructs the authenticated CLOB client. Throws if called in
-   * dry-run mode — callers should always check {@link is_dry_run} first.
+   * Lazily constructs the authenticated CLOB client. Throws when credentials
+   * are missing; check {@link can_trade} first.
    */
   private get_clob_client(): ClobClient {
-    if (this.is_dry_run()) {
-      throw new Error("get_clob_client called in dry-run mode");
-    }
+    if (!this.can_trade()) throw new Error("polymarket credentials are missing");
     if (!this.clob_client) {
       const provider = this.cfg.polygonRpcUrl
         ? new providers.JsonRpcProvider(this.cfg.polygonRpcUrl)
@@ -281,131 +340,63 @@ export class PolymarketClient {
         creds,
         signatureType: POLY_PROXY,
         funderAddress: this.cfg.funderAddress,
+        // Without this the library returns errors as normal values, and a
+        // lost reply looks like an order that filled zero shares.
+        throwOnError: true,
       });
     }
     return this.clob_client;
   }
 
-  private simulate_dry_run(input: PlaceMarketOrderInput): PlaceMarketOrderResult {
-    this.log.info(
-      {
-        clientOrderId: input.clientOrderId,
-        tokenId: input.tokenId,
-        side: input.side,
-        size: input.sizeShares,
-        priceCents: input.priceCents,
-      },
-      "DRY-RUN: would place Polymarket FAK order",
-    );
-    return {
-      polymarketOrderId: `dryrun-${input.clientOrderId}`,
-      filledShares: input.sizeShares,
-      avgPriceCents: input.priceCents,
-      fullyFilled: true,
-    };
-  }
-
-  private build_order_payload(input: PlaceMarketOrderInput) {
-    const price_decimal = input.priceCents / 100;
-    const dollar_amount =
-      input.side === "BUY"
-        ? Math.round(input.sizeShares * price_decimal * 100) / 100
-        : input.sizeShares;
-    return {
-      tokenID: input.tokenId,
-      price: price_decimal,
-      amount: dollar_amount,
-      side: input.side === "BUY" ? PolySide.BUY : PolySide.SELL,
-    };
-  }
-
-  private build_order_options(input: PlaceMarketOrderInput) {
-    return {
-      tickSize: input.tickSize as "0.1" | "0.01" | "0.001" | "0.0001",
-      negRisk: input.negRisk,
-    };
-  }
-
-  private interpret_order_response(
-    resp: unknown,
-    input: PlaceMarketOrderInput,
-  ): PlaceMarketOrderResult {
-    const r = resp as {
-      success?: boolean;
-      errorMsg?: string;
-      orderID?: string;
-      takingAmount?: string;
-      makingAmount?: string;
-      status?: string;
-    };
-    if (r.success === false || r.errorMsg) {
-      throw new RetryableError(r.errorMsg ?? "polymarket order rejected");
+  private async get_order_or_null(order_id: string) {
+    try {
+      return (await this.get_clob_client().getOrder(order_id)) || null;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
     }
-
-    this.log.debug(
-      {
-        side: input.side,
-        priceCentsCap: input.priceCents,
-        requestedShares: input.sizeShares,
-        makingAmount: r.makingAmount,
-        takingAmount: r.takingAmount,
-        status: r.status,
-        orderID: r.orderID,
-      },
-      "polymarket order response (raw amounts)",
-    );
-
-    const filled_shares = this.compute_filled_shares(r, input);
-    const avg_price_cents = this.compute_avg_price(r, input, filled_shares);
-    const fully_filled = filled_shares >= input.sizeShares;
-
-    return {
-      polymarketOrderId: r.orderID ?? null,
-      filledShares: filled_shares,
-      avgPriceCents: avg_price_cents,
-      fullyFilled: fully_filled,
-      raw: resp,
-    };
   }
 
   /**
-   * Polymarket order semantics:
-   *   BUY  → maker = USDC,   taker = shares
-   *   SELL → maker = shares, taker = USDC
-   * makingAmount / takingAmount report the FILLED portion of each side in
-   * human units (e.g. "1.0" for 1 share, "0.17" for 17¢).
+   * makingAmount / takingAmount are the filled part, in human units:
+   *   BUY  → making = dollars, taking = shares
+   *   SELL → making = shares,  taking = dollars
    */
-  private compute_filled_shares(
-    resp: { takingAmount?: string; makingAmount?: string },
-    input: PlaceMarketOrderInput,
-  ): number {
-    const shares_str = input.side === "BUY" ? resp.takingAmount : resp.makingAmount;
-    const num = Number(shares_str ?? 0);
-    return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
+  private read_order_response(resp: unknown, side: "BUY" | "SELL"): SubmitOrderResult {
+    const r = (resp ?? {}) as {
+      success?: boolean;
+      errorMsg?: string;
+      orderID?: string;
+      status?: string;
+      makingAmount?: string;
+      takingAmount?: string;
+    };
+    if (r.success === false && r.errorMsg) return { kind: "REJECTED", reason: r.errorMsg };
+    const shares = Number((side === "BUY" ? r.takingAmount : r.makingAmount) || 0);
+    const dollars = Number((side === "BUY" ? r.makingAmount : r.takingAmount) || 0);
+    // "delayed" and empty answers mean the fill is not known yet.
+    if (r.status !== "matched" || !r.orderID || !(shares > 0) || !(dollars > 0)) {
+      return { kind: "UNKNOWN", reason: `unclear order answer (status ${r.status ?? "none"})` };
+    }
+    const filled = to_micro(shares);
+    return {
+      kind: "FILLED",
+      orderId: r.orderID,
+      filledMicro: filled,
+      avgPriceCents: avg_cents(to_micro(dollars), filled)!,
+    };
   }
 
-  private compute_avg_price(
-    resp: { takingAmount?: string; makingAmount?: string },
-    input: PlaceMarketOrderInput,
-    filled_shares: number,
-  ): number | null {
-    if (filled_shares === 0) return null;
-    const usdc_str = input.side === "BUY" ? resp.makingAmount : resp.takingAmount;
-    const usdc = Number(usdc_str ?? 0);
-    if (!Number.isFinite(usdc) || usdc <= 0) return input.priceCents;
-    return Math.round((usdc / filled_shares) * 100);
-  }
-
-  private classify_order_error(err: unknown): Error {
-    const msg = (err as Error)?.message ?? String(err);
-    const lowered = msg.toLowerCase();
-    const unrecoverable =
-      lowered.includes("invalid signature") ||
-      lowered.includes("not allowed") ||
-      lowered.includes("forbidden") ||
-      lowered.includes("invalid token") ||
-      lowered.includes("blocked");
-    return unrecoverable ? new UnrecoverableError(msg, err) : new RetryableError(msg, err);
+  private read_order_error(err: unknown): SubmitOrderResult {
+    const reason = err instanceof Error ? err.message : String(err);
+    const status = err instanceof ApiError ? err.status : undefined;
+    const is_clear_no =
+      status !== undefined &&
+      status >= 400 &&
+      status < 500 &&
+      status !== 408 &&
+      !reason.toLowerCase().includes("duplicate");
+    return { kind: is_clear_no ? "REJECTED" : "UNKNOWN", reason };
   }
 
   private shape_top(summary: {
@@ -541,4 +532,16 @@ function parse_price(input: string | undefined): number | null {
   if (input === undefined) return null;
   const n = Number(input);
   return Number.isFinite(n) ? n : null;
+}
+
+/** Human units ("10.45") to millionths. */
+function to_micro(value: string | number): bigint {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`bad amount from polymarket: ${value}`);
+  return BigInt(Math.round(n * 1_000_000));
+}
+
+function avg_cents(cost_micro: bigint, filled_micro: bigint): number | null {
+  if (filled_micro === 0n) return null;
+  return Math.round((Number(cost_micro) / Number(filled_micro)) * 100);
 }

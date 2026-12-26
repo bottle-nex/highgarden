@@ -75,6 +75,14 @@ export interface PlaceOrderParams {
   userKeypair: Keypair;
 }
 
+/** A signed transaction that has not been sent. */
+export interface PreparedTransaction {
+  signatureBytes: Buffer;
+  rawTransaction: Buffer;
+  blockhash: string;
+  lastValidBlockHeight: number;
+}
+
 export interface ClaimParams {
   user: PublicKey;
   market: PublicKey;

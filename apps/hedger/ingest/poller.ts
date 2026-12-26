@@ -7,6 +7,9 @@ import type Cursor from "../db/cursor";
 import type { FillHandler } from "./listener";
 import type HealthServer from "../health";
 
+/** How long to wait for a listed transaction the node cannot return. */
+const MISSING_TX_RETRY_MS = 10 * 60_000;
+
 /**
  * Periodically scans the on-chain signature history for the program and
  * replays any signatures newer than the cursor through the same handler
@@ -158,6 +161,16 @@ export default class Poller {
             commitment: this.finality(),
             maxSupportedTransactionVersion: 0,
         });
+        // The node lists this transaction but cannot return it yet. Try again
+        // next tick, because moving on would lose the trade. An old one will
+        // never come back, so do not let it block everything after it.
+        if (!tx) {
+            const age_ms = Date.now() - (sig.blockTime ?? 0) * 1000;
+            if (age_ms < MISSING_TX_RETRY_MS) {
+                throw new Error(`transaction ${sig.signature} is not available yet`);
+            }
+            this.log.error({ signature: sig.signature }, "transaction is gone, skipping it");
+        }
         const logs = tx?.meta?.logMessages ?? [];
         const events = this.decoder.decode_logs(logs);
 
