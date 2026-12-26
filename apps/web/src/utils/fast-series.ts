@@ -20,13 +20,15 @@ export function cadence_ms_for_series(series_key: string): number {
  *  whether to show the "Go to live round" banner — a market that's
  *  either already resolved or hasn't started yet should offer the
  *  user a one-click jump to the slot they can actually trade. */
-export function is_slot_live(market: Pick<MarketDTO, 'endAt' | 'fastSeriesKey'>): boolean {
+export function is_slot_live(
+    market: Pick<MarketDTO, 'endAt' | 'fastSeriesKey'>,
+    now: number = Date.now(),
+): boolean {
     if (!market.fastSeriesKey) return false;
     const cadence_ms = cadence_ms_for_series(market.fastSeriesKey);
     if (cadence_ms <= 0) return false;
     const end = new Date(market.endAt).getTime();
     if (!Number.isFinite(end)) return false;
-    const now = Date.now();
     return end - cadence_ms <= now && now < end;
 }
 

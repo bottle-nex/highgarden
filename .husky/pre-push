@@ -20,9 +20,9 @@ bun check-types || {
   exit 1
 }
 
-# Build check
+# Build check. Next.js cannot build when the shell has NODE_ENV=development.
 echo "${CYAN}Running build...${RESET}"
-bun run build || {
+NODE_ENV=production bun run build || {
   echo "${RED}✖ Build failed${RESET}"
   exit 1
 }

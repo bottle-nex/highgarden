@@ -67,6 +67,7 @@ export function useOrderBook(
                 clearTimeout(trailing_timer.current);
                 trailing_timer.current = null;
             }
+            // eslint-disable-next-line react-hooks/set-state-in-effect
             set_display_depth(undefined);
             last_commit_at.current = 0;
             return;

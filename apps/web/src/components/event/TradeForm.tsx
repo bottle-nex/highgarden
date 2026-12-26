@@ -1,5 +1,5 @@
 'use client';
-import { JSX, useEffect, useMemo, useRef, useState } from 'react';
+import { JSX, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
 import { toast } from 'sonner';
@@ -36,6 +36,8 @@ const QUICK_AMOUNTS_SHARES = [1, 5, 10, 50] as const;
  * during migration and will be merged once the new flow soaks in prod.
  */
 const USE_HEDGE_FIRST_TRADE: boolean = process.env.NEXT_PUBLIC_USE_HEDGE_FIRST_TRADE === 'true';
+
+const subscribe_nothing = () => () => {};
 
 // Stable identity: the magicui <Confetti> destructures `globalOptions` with a
 // default object literal that is reallocated every render, which makes its
@@ -75,15 +77,16 @@ export default function TradeForm({ market }: Props): JSX.Element {
     const [pending, set_pending] = useState<boolean>(false);
     const [focused, set_focused] = useState<boolean>(false);
     const [img_error, set_img_error] = useState<boolean>(false);
-    const [mounted, set_mounted] = useState<boolean>(false);
+    // False on the server and during the first paint, true in the browser.
+    const mounted = useSyncExternalStore(
+        subscribe_nothing,
+        () => true,
+        () => false,
+    );
     const confetti_ref = useRef<ConfettiRef>(null);
     const form_ref = useRef<HTMLDivElement>(null);
     const requireAuth = useRequireAuth();
     const open_deposit_dialog = useDepositDialogStore((s) => s.setOpen);
-
-    useEffect(() => {
-        set_mounted(true);
-    }, []);
 
     const yes_depth = useOrderBookDepthStore(selectDepth(market.id, Outcome.YES));
     const no_depth = useOrderBookDepthStore(selectDepth(market.id, Outcome.NO));

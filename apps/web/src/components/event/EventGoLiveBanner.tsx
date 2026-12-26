@@ -20,22 +20,19 @@ import { cadence_ms_for_series, is_slot_live } from '@/utils/fast-series';
  */
 export default function EventGoLiveBanner({ market }: { market: MarketDTO }): JSX.Element | null {
     const router = useRouter();
-    const [tick, set_tick] = useState(0);
+    const [now, set_now] = useState(() => Date.now());
     const [loading, set_loading] = useState(false);
 
     // The "is this slot live now" check depends on the wall clock, so
     // we re-evaluate every second. Cheap (just a Date.now comparison)
     // and matches the resolution of the underlying timestamps.
     useEffect(() => {
-        const id = setInterval(() => set_tick((t) => t + 1), 1_000);
+        const id = setInterval(() => set_now(Date.now()), 1_000);
         return () => clearInterval(id);
     }, []);
 
     if (!market.fastSeriesKey) return null;
-    // Reference `tick` so the eslint/react deps catch the re-render
-    // dependency on the wall clock without a no-op variable.
-    void tick;
-    if (is_slot_live(market)) return null;
+    if (is_slot_live(market, now)) return null;
 
     const handle_click = async () => {
         if (loading) return;
@@ -94,7 +91,7 @@ export default function EventGoLiveBanner({ market }: { market: MarketDTO }): JS
     const slot_status = (() => {
         const end = new Date(market.endAt).getTime();
         if (!Number.isFinite(end)) return 'This slot';
-        return Date.now() >= end ? 'This round has ended' : 'This round hasn’t started yet';
+        return now >= end ? 'This round has ended' : 'This round hasn’t started yet';
     })();
 
     return (
